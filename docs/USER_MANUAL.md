@@ -142,7 +142,9 @@ The **Node.aec Connector** window is the only Connector window. From top to bott
 
 | Message | Meaning |
 |---|---|
-| *"Tudo certo — licenças atualizadas até DD/MM/AAAA."* ✅ | All good; you are covered until that date. |
+| *"Tudo certo — licenças atualizadas até DD/MM/AAAA."* ✅ | All good; licenses synced in this Revit session and are covered until that date. |
+| *"Licenças salvas válidas até DD/MM/AAAA. Clique em Atualizar licenças para sincronizar esta sessão."* ⚠️ | Your saved offline licenses are still valid until that date, but entitlements have not been synced in this Revit session yet (e.g. offline at startup). Click **Atualizar licenças** to sync. |
+| *"Licenças ainda não sincronizadas nesta sessão. Clique em Atualizar licenças."* ⚠️ | You are signed in, but no local license has been synced in this Revit session yet. Click **Atualizar licenças**. |
 | *"Sua sessão expirou. Entre com sua conta novamente para atualizar suas licenças."* ⚠️ | Your sign-in session expired. Sign in again to refresh licenses (any valid local offline lease continues working until it expires). |
 | *"Nenhuma licença encontrada neste computador ainda."* | You have not activated or synced anything here yet. |
 | *"Licenças desatualizadas desde DD/MM/AAAA. Conecte-se à internet e clique em Atualizar licenças."* ⚠️ | The offline term has lapsed; you need to sync. |
@@ -258,9 +260,12 @@ Revit versions you chose last time; a first install uses every Revit version on 
 (run the installer again later to change that). The progress and any error show on the
 plugin's second line. One install runs at a time.
 
-A plugin installed here that is not on your account appears at the end with the grey label
+A plugin installed here that is not in the synced account lease appears at the end with the grey label
 *"Sem licença nesta conta"*: it is installed, but it will not run until a license is
-activated (for example, it belonged to another account or its trial ended).
+activated (for example, it belonged to another account or its trial ended). If licenses have
+not yet synced in the current Revit session (for example, Revit started offline), the row
+shows the amber label *"Licença não sincronizada"* instead, so it is not mislabeled before
+syncing; click **Atualizar licenças** to check.
 
 **Status labels:**
 
@@ -271,7 +276,8 @@ activated (for example, it belonged to another account or its trial ended).
 | *"Vence em N dias"*, *"Vence amanhã"*, *"Vence hoje"* | amber | Still works; ends within 14 days. Renew it in time. |
 | *"Expirado em DD/MM/AAAA"* | red | Lapsed; the plugin is blocked. |
 | *"Cancelado"*, *"Suspenso"*, *"Revogado"*, *"Inativo"*, *"Não liberado"* | red | Blocked by the platform. Contact support or the vendor. |
-| *"Sem licença nesta conta"* | grey | Installed on this computer, not on your account. |
+| *"Licença não sincronizada"* | amber | Installed on this computer, but licenses have not synced in this Revit session yet. Click **Atualizar licenças**. |
+| *"Sem licença nesta conta"* | grey | Installed on this computer, confirmed not on your account after syncing in this session. |
 
 **With many plugins:**
 
