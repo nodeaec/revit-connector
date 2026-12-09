@@ -123,7 +123,7 @@ dotnet build src/NodeAec.Connector/NodeAec.Connector.csproj -c Release -p:RevitY
 dotnet build src/NodeAec.Connector/NodeAec.Connector.csproj -c Release -p:RevitYear=2026
 
 # 4. Package bundle zip and Setup.exe (Windows PowerShell)
-powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.4.0
+powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 0.5.0
 ```
 
 > [!IMPORTANT]

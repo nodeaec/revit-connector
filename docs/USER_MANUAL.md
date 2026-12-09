@@ -1,7 +1,7 @@
 # User Manual — Node.aec Connector
 
 > **Product:** Node.aec Connector — Governance and licensing add-in for Autodesk Revit
-> **Applies to:** Connector 0.4.0 (the version is shown in the footer of the Connector window; 0.3.0 has three Ribbon buttons and does not check for updates) · **Updated:** October 2026
+> **Applies to:** Connector 0.5.0 (the version is shown in the footer of the Connector window; 0.3.0 has three Ribbon buttons and does not check for updates) · **Updated:** December 2026
 > **Platform:** Windows 10/11 (64-bit) · Autodesk Revit 2023–2027 (one installer for every version)
 > **UI language:** Portuguese (Brazil)
 
@@ -71,12 +71,12 @@ It follows the **Hub & Micro-Gate** model:
 Installation is normally done by your company's IT/manager team, but the procedure is simple:
 
 1. **Close Autodesk Revit** (if open). The installer refuses to continue while Revit is running, because it has to replace files Revit keeps in use.
-2. Run `NodeAec.Connector-0.4.0-Setup.exe` (double-click → Next).
+2. Run `NodeAec.Connector-0.5.0-Setup.exe` (double-click → Next).
 3. On the **Versoes do Autodesk Revit** page, check the Revit versions that should load the Connector. Versions installed on the computer are already checked and marked *instalado*. You can also check a version you haven't installed yet. At least one version must be checked.
 4. Finish the wizard. The Connector is installed in `C:\ProgramData\Autodesk\ApplicationPlugins\NodeAec.Connector.bundle\`.
 5. **Open Autodesk Revit.** The **Node.aec** tab appears automatically on the Ribbon.
 
-Alternative for IT teams: extract `NodeAec.Connector-<version>.bundle.zip` into `C:\ProgramData\Autodesk\ApplicationPlugins\` (it enables every version), or run the installer silently: `NodeAec.Connector-0.4.0-Setup.exe /VERYSILENT /RevitYears=2025,2026`.
+Alternative for IT teams: extract `NodeAec.Connector-<version>.bundle.zip` into `C:\ProgramData\Autodesk\ApplicationPlugins\` (it enables every version), or run the installer silently: `NodeAec.Connector-0.5.0-Setup.exe /VERYSILENT /RevitYears=2025,2026`.
 
 > ✅ **Check:** when Revit opens, look for the **Node.aec** tab at the top of the Ribbon. If it does not show up, close Revit completely (including background processes) and open it again. If it persists, see [Troubleshooting](#16-troubleshooting).
 
@@ -502,6 +502,12 @@ No. It does not touch Revit models — only the Ribbon, licenses, and its own wi
 
 ## 18. Release Notes and Known Limitations
 
+### 0.5.0 (December 2026)
+
+- **Uninstall plugins from Meus plugins:** an installed plugin's row now offers **Desinstalar**. A confirmation shows the plugin's **name and version**, and only that plugin's bundle folder is removed.
+- **Pending removal:** if Revit is still using the plugin's files, the Connector records the removal and finishes it on the next Revit start; the row asks you to close Revit to conclude (*"Feche o Revit para concluir a desinstalação. O plugin será removido na próxima abertura."*).
+- **The license is not affected:** uninstalling **does not free a seat** nor change your account's licenses. The license stays available, so you can reinstall whenever you want; to free a seat, use the **Node.aec web portal** as before.
+
 ### 0.4.0 (October 2026)
 
 - **One Ribbon button,** **Connector**, in the panel now called **Node.aec**. It opens the only Connector window, now called **Node.aec Connector**, which also holds the plugin list (**Meus plugins**) and the catalog link. The **Meus Plugins** and **Explorar Catálogo** buttons are gone.
@@ -549,11 +555,11 @@ No. It does not touch Revit models — only the Ribbon, licenses, and its own wi
 
 | Channel | How to use |
 |---|---|
-| **Technical support** | Have at hand: the **machine ID** (Connector window → "Tenho uma chave de ativação" → "Identificação desta máquina"), the version (shown in the window footer, e.g. **Node.aec Connector 0.4.0**), and the exact error message. |
+| **Technical support** | Have at hand: the **machine ID** (Connector window → "Tenho uma chave de ativação" → "Identificação desta máquina"), the version (shown in the window footer, e.g. **Node.aec Connector 0.5.0**), and the exact error message. |
 | **Portal / catalog** | [https://nodeaec.com.br/products](https://nodeaec.com.br/products) |
 | **Account area** | [https://nodeaec.com.br](https://nodeaec.com.br) |
 | **Repository and issue tracker** | [github.com/nodeaec/revit-connector](https://github.com/nodeaec/revit-connector) — open an *issue* describing the step-by-step problem. |
 
 ---
 
-*User Manual — Node.aec Connector · Node.aec (https://nodeaec.com.br) · October 2026*
+*User Manual — Node.aec Connector · Node.aec (https://nodeaec.com.br) · December 2026*

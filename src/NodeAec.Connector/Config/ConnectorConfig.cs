@@ -16,7 +16,7 @@ public static class ConnectorConfig
     /// User-Agent) and shown in the window titles. Must equal <c>&lt;Version&gt;</c> in
     /// <c>NodeAec.Connector.csproj</c>; a unit test fails when they drift.
     /// </summary>
-    public const string Version = "0.4.0";
+    public const string Version = "0.5.0";
 
     /// <summary>
     /// The Connector's own product slug on the platform: the update check reads its latest
