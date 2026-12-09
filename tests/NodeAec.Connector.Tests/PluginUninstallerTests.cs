@@ -181,6 +181,49 @@ public class PluginUninstallerTests : IDisposable
         Assert.False(File.Exists(_pendingFile));
     }
 
+    // ---------- Reparse points (symlinks and junctions) are never followed ----------
+
+    [Fact]
+    public void Uninstall_SymlinkBundleDirectory_RejectedAndTargetPreserved()
+    {
+        string machine = NewRoot("machine");
+        string target = Path.Combine(_root, "outside-target");
+        Directory.CreateDirectory(target);
+        File.WriteAllText(Path.Combine(target, PluginInventory.ProductFileName), ProductJson(SampleSlug));
+        string sentinel = Path.Combine(target, "sentinel.txt");
+        File.WriteAllText(sentinel, "must survive");
+        string link = Path.Combine(machine, "Linked.bundle");
+        Directory.CreateSymbolicLink(link, target);
+
+        Assert.False(PluginUninstaller.IsManagedBundleForSlug(link, SampleSlug, new[] { machine }));
+
+        var result = PluginUninstaller.Uninstall(SampleSlug, new[] { machine }, _pendingFile);
+
+        Assert.Equal(UninstallOutcome.NotFound, result.Outcome);
+        Assert.Equal(0, result.RemovedCount);
+        Assert.True(Directory.Exists(target));
+        Assert.True(File.Exists(sentinel));
+        Assert.Equal("must survive", File.ReadAllText(sentinel));
+        Assert.False(File.Exists(_pendingFile));
+    }
+
+    [Fact]
+    public void IsManagedBundleForSlug_SymlinkProductFile_Rejected()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        string outside = Path.Combine(_root, "outside-target");
+        Directory.CreateDirectory(outside);
+        string externalProductFile = Path.Combine(outside, "product.json");
+        File.WriteAllText(externalProductFile, ProductJson(SampleSlug));
+
+        string productFile = Path.Combine(bundle, PluginInventory.ProductFileName);
+        File.Delete(productFile);
+        File.CreateSymbolicLink(productFile, externalProductFile);
+
+        Assert.False(PluginUninstaller.IsManagedBundleForSlug(bundle, SampleSlug, new[] { machine }));
+    }
+
     // ---------- Immediate removal ----------
 
     [Fact]
@@ -358,6 +401,45 @@ public class PluginUninstallerTests : IDisposable
         var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
         Assert.Equal(SampleSlug, entry.Slug);
         Assert.Equal(bundle, entry.BundlePath);
+    }
+
+    [Fact]
+    public void ReplayPending_PersistentFailure_DiscardsEntryAfterMaxAttempts()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        SavePending(Pending(SampleSlug, bundle));
+        int deleteCalls = 0;
+        Action<string> delete = _ =>
+        {
+            deleteCalls++;
+            throw new UnauthorizedAccessException("permanent denial");
+        };
+
+        // Attempts below the cap keep the entry and persist the incremented counter.
+        for (int attempt = 1; attempt < PluginUninstaller.MaxReplayAttempts; attempt++)
+        {
+            var interim = PluginUninstaller.ReplayPending(new[] { machine }, _pendingFile, delete);
+
+            Assert.Equal(0, interim.Removed);
+            Assert.Equal(1, interim.StillPending);
+            Assert.Equal(0, interim.Discarded);
+            var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+            Assert.Equal(SampleSlug, entry.Slug);
+            Assert.Equal(bundle, entry.BundlePath);
+            Assert.Equal(attempt, entry.Attempts);
+            Assert.True(Directory.Exists(bundle));
+        }
+
+        // The attempt that reaches the cap discards the entry and empties the queue.
+        var final = PluginUninstaller.ReplayPending(new[] { machine }, _pendingFile, delete);
+
+        Assert.Equal(0, final.Removed);
+        Assert.Equal(0, final.StillPending);
+        Assert.Equal(1, final.Discarded);
+        Assert.Equal(PluginUninstaller.MaxReplayAttempts, deleteCalls);
+        Assert.False(File.Exists(_pendingFile));
+        Assert.True(Directory.Exists(bundle));
     }
 
     // ---------- The master lease is never part of an uninstall ----------

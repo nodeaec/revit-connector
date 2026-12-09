@@ -78,6 +78,10 @@ internal sealed class PendingUninstallEntry
     /// <summary>When the removal was requested (UTC).</summary>
     [JsonPropertyName("requestedAtUtc")]
     public DateTimeOffset RequestedAtUtc { get; set; }
+
+    /// <summary>How many startup replays have already failed to delete this bundle.</summary>
+    [JsonPropertyName("attempts")]
+    public int Attempts { get; set; }
 }
 
 /// <summary>
@@ -104,7 +108,9 @@ internal static class PendingUninstallStore
 
     /// <summary>
     /// Reads the pending entries. A missing file returns an empty list; malformed JSON, an
-    /// unreadable file, or entries without slug/path are discarded with a warning.
+    /// unreadable file, or entries without slug/path are discarded with a warning. The
+    /// <see cref="PendingUninstallEntry.Attempts"/> counter is read back, so a replay failure is
+    /// never forgotten between sessions; an entry written before the counter existed loads as 0.
     /// </summary>
     /// <param name="filePath">Pending file path.</param>
     /// <returns>Entries that can be replayed; empty when there are none.</returns>
@@ -157,7 +163,8 @@ internal static class PendingUninstallStore
 
     /// <summary>
     /// Writes the pending entries with <see cref="LeaseStorage.WriteAllBytesAtomic"/>; an empty
-    /// list deletes the file (best-effort) so no stale entry survives.
+    /// list deletes the file (best-effort) so no stale entry survives. The whole entry is
+    /// serialized, so <see cref="PendingUninstallEntry.Attempts"/> survives the rewrite.
     /// </summary>
     /// <param name="filePath">Pending file path.</param>
     /// <param name="entries">Entries to keep.</param>
@@ -266,6 +273,12 @@ internal static class PluginUninstaller
     /// <summary>Largest <c>NodeAec.product.json</c> read; anything bigger is not a real product file.</summary>
     private const long MaxProductFileBytes = 256 * 1024;
 
+    /// <summary>
+    /// Maximum startup replay failures tolerated before a pending entry is discarded (e.g. persistent
+    /// ACL denial in ProgramData without elevation), preventing an infinite pending state.
+    /// </summary>
+    internal const int MaxReplayAttempts = 3;
+
     /// <summary>Both separators, so root folders are compared without a trailing slash on either OS.</summary>
     private static readonly char[] DirectorySeparators = { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
 
@@ -274,7 +287,9 @@ internal static class PluginUninstaller
     /// <paramref name="expectedSlug"/>: the slug is valid and is not the Connector's, the folder
     /// is a direct <c>*.bundle</c> child of one of <paramref name="allowedRoots"/>, its
     /// <c>NodeAec.product.json</c> is small and well formed, and it names exactly that slug.
-    /// Never throws.
+    /// Symbolic links and NTFS junctions (<see cref="FileAttributes.ReparsePoint"/>) are rejected
+    /// for both the bundle folder and its product file, so a link inside a trusted root can never
+    /// redirect the deletion to a folder outside it. Never throws.
     /// </summary>
     /// <param name="bundleDir">Candidate bundle folder.</param>
     /// <param name="expectedSlug">Slug of the product being uninstalled.</param>
@@ -303,6 +318,14 @@ internal static class PluginUninstaller
                 return false;
             }
 
+            // A symlink/junction named "X.bundle" would make the trusted-root check meaningless:
+            // deleting it (recursive) could reach a folder outside the allowed roots.
+            if (!Directory.Exists(fullBundle) ||
+                (File.GetAttributes(fullBundle) & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+
             string? parent = Directory.GetParent(fullBundle)?.FullName;
             if (parent == null || !IsUnderAnyRoot(parent, allowedRoots))
             {
@@ -311,7 +334,9 @@ internal static class PluginUninstaller
 
             string productFile = Path.Combine(fullBundle, PluginInventory.ProductFileName);
             var info = new FileInfo(productFile);
-            if (!info.Exists || info.Length > MaxProductFileBytes)
+            if (!info.Exists ||
+                (info.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                info.Length > MaxProductFileBytes)
             {
                 return false;
             }
@@ -465,7 +490,9 @@ internal static class PluginUninstaller
     /// <summary>
     /// Retries the removals recorded in <paramref name="pendingFilePath"/>: entries whose folder
     /// is gone, or no longer passes <see cref="IsManagedBundleForSlug"/>, are discarded; folders
-    /// that can be deleted now are removed; the rest stay pending (for example, Revit still open).
+    /// that can be deleted now are removed; the rest stay pending (for example, Revit still open),
+    /// up to <see cref="MaxReplayAttempts"/> failed replays — after that the entry is discarded so
+    /// a permanent denial (ACL without elevation) cannot keep the queue alive forever.
     /// Never throws.
     /// </summary>
     /// <param name="roots">Trusted <c>ApplicationPlugins</c> folders.</param>
@@ -517,10 +544,23 @@ internal static class PluginUninstaller
                 }
                 catch (Exception ex)
                 {
-                    remaining.Add(entry);
-                    ConnectorLog.Write(
-                        "WARN",
-                        $"Remoção pendente adiada para {SafeName(entry.BundlePath)}: {ex.GetType().Name}.");
+                    // Every failed replay is counted; a permanent failure (ACL denial in
+                    // ProgramData without elevation) must not keep the entry pending forever.
+                    entry.Attempts++;
+                    if (entry.Attempts >= MaxReplayAttempts)
+                    {
+                        discarded++;
+                        ConnectorLog.Write(
+                            "WARN",
+                            $"Remoção pendente descartada após {MaxReplayAttempts} tentativas para {SafeName(entry.BundlePath)}: {ex.GetType().Name}.");
+                    }
+                    else
+                    {
+                        remaining.Add(entry);
+                        ConnectorLog.Write(
+                            "WARN",
+                            $"Remoção pendente adiada para {SafeName(entry.BundlePath)} (tentativa {entry.Attempts}/{MaxReplayAttempts}): {ex.GetType().Name}.");
+                    }
                 }
             }
 

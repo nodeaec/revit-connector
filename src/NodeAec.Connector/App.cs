@@ -154,6 +154,12 @@ public class App : IExternalApplication
     }
 
     /// <summary>
+    /// Guards the one-shot startup replay against a duplicated <c>OnStartup</c> (add-in reload or
+    /// Add-In Manager): a second call returns instead of replaying the same queue concurrently.
+    /// </summary>
+    private static int _pendingReplayStarted;
+
+    /// <summary>
     /// Fires one background replay of <c>pending-uninstalls.json</c> (fire-and-forget). The
     /// folders were postponed by a previous session because Revit held their files; a bundle
     /// still locked here stays in the file and is retried on the next start. Any exception
@@ -161,6 +167,11 @@ public class App : IExternalApplication
     /// </summary>
     private static void ReplayPendingUninstalls()
     {
+        if (Interlocked.Exchange(ref _pendingReplayStarted, 1) != 0)
+        {
+            return;
+        }
+
         _ = Task.Run(() =>
         {
             try
