@@ -458,4 +458,83 @@ public class ConnectorApiClientTests : IDisposable
         Assert.False(success);
         Assert.False(File.Exists(dest));
     }
+
+    [Theory]
+    [InlineData("INVALID_TOKEN")]
+    [InlineData("UNAUTHORIZED")]
+    [InlineData("TOKEN_EXPIRED")]
+    [InlineData("SESSION_EXPIRED")]
+    [InlineData(null)]
+    public void ExtractApiError_401AuthFailure_NeverExposesRawServerText(string? code)
+    {
+        string body = code == null
+            ? JsonSerializer.Serialize(new { error = true, status = 401, message = "Invalid token." })
+            : JsonSerializer.Serialize(new { error = true, status = 401, code, message = "Invalid token." });
+
+        var err = ConnectorApiClient.ExtractApiError(body, 401);
+
+        Assert.Equal(ConnectorApiClient.SessionExpiredMessage, err.Message);
+        Assert.DoesNotContain("Invalid token", err.Message);
+    }
+
+    [Fact]
+    public async Task SyncMasterEntitlementsAsync_401InvalidToken_ClearsSessionPreservesLeaseAndHidesRawMessage()
+    {
+        using var machineGuidScope = TestHelpers.WithMachineGuid("test-guid-401");
+        Assert.True(LeaseStorage.SaveSession("maria@escritorio.com.br", "expired-jwt", "Maria"));
+        Assert.True(LeaseStorage.SaveMasterLease("existing-valid-lease"));
+
+        var handler = new MockHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new
+            {
+                error = true,
+                status = 401,
+                code = "INVALID_TOKEN",
+                message = "Invalid token."
+            }))
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var client = new ConnectorApiClient("https://api.test", httpClient);
+
+        var result = await client.SyncMasterEntitlementsAsync("expired-jwt");
+
+        Assert.False(result.Success);
+        Assert.True(result.IsSessionExpired);
+        Assert.Equal(ConnectorApiClient.SessionExpiredMessage, result.Message);
+        Assert.DoesNotContain("Invalid token", result.Message);
+        Assert.Null(LeaseStorage.LoadSession());
+        Assert.Equal("existing-valid-lease", LeaseStorage.LoadMasterLease());
+    }
+
+    [Fact]
+    public async Task RequestDownloadUrlAsync_401InvalidToken_ClearsSessionAndFlagsExpired()
+    {
+        Assert.True(LeaseStorage.SaveSession("maria@escritorio.com.br", "expired-jwt", "Maria"));
+        Assert.True(LeaseStorage.SaveMasterLease("existing-valid-lease"));
+
+        var handler = new MockHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new
+            {
+                error = true,
+                status = 401,
+                code = "INVALID_TOKEN",
+                message = "Invalid token."
+            }))
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var client = new ConnectorApiClient("https://api.test", httpClient);
+
+        var result = await client.RequestDownloadUrlAsync("plugin-a", "v1", "f1", "expired-jwt");
+
+        Assert.Null(result.Url);
+        Assert.True(result.IsSessionExpired);
+        Assert.Equal(ConnectorApiClient.SessionExpiredMessage, result.ErrorMessage);
+        Assert.DoesNotContain("Invalid token", result.ErrorMessage);
+        Assert.Null(LeaseStorage.LoadSession());
+        Assert.Equal("existing-valid-lease", LeaseStorage.LoadMasterLease());
+    }
 }

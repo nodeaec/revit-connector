@@ -37,6 +37,13 @@ public class SyncResult
     public string? ErrorCode { get; set; }
 
     /// <summary>
+    /// <c>true</c> when the API rejected the user session token (HTTP 401 or auth error code
+    /// such as <c>INVALID_TOKEN</c> / <c>UNAUTHORIZED</c>). The local session has already
+    /// been cleared so the UI can transition to the expired-session state.
+    /// </summary>
+    public bool IsSessionExpired { get; set; }
+
+    /// <summary>
     /// Display-ready warning for when the operation degraded on verification keys (lease
     /// saved without a verified signature, or JWKS not refreshed).
     /// <c>null</c> = no degradation; the UI then shows the default success message.
@@ -62,13 +69,14 @@ public class SyncResult
         };
     }
 
-    public static SyncResult Failed(string message, string? errorCode = null)
+    public static SyncResult Failed(string message, string? errorCode = null, bool isSessionExpired = false)
     {
         return new SyncResult
         {
             Success = false,
             Message = message,
             ErrorCode = errorCode,
+            IsSessionExpired = isSessionExpired,
         };
     }
 }

@@ -134,12 +134,13 @@ public class App : IExternalApplication
         {
         }
 
-        // 8. Periodic background heartbeat (non-blocking): fires immediately on startup and
-        // renews the lease every 6 h — it used to be one-shot, so a machine that started offline
-        // never renewed for the whole session. Failure/offline simply waits for the next
-        // firing. The atomic swap avoids stacked timers if the add-in reloads in the
-        // same process (the previous timer is discarded).
-        var heartbeatTimer = new Timer(_ => RunHeartbeat(), null, TimeSpan.Zero, HeartbeatPeriod);
+        // 8. Periodic background sync & heartbeat (non-blocking): fires immediately on startup
+        // (running a once-per-session master sync when the session is valid so new licenses arrive
+        // automatically) and renews the lease every 6 h. Failure/offline simply waits for the next
+        // firing with the previous lease preserved. Atomic swaps avoid stacked timers on add-in reload.
+        var coordinator = new BackgroundSyncCoordinator();
+        Interlocked.Exchange(ref _syncCoordinator, coordinator);
+        var heartbeatTimer = new Timer(_ => RunBackgroundSync(coordinator), null, TimeSpan.Zero, HeartbeatPeriod);
         Interlocked.Exchange(ref _heartbeatTimer, heartbeatTimer)?.Dispose();
 
         return Result.Succeeded;
@@ -149,39 +150,15 @@ public class App : IExternalApplication
     private static readonly TimeSpan HeartbeatPeriod = TimeSpan.FromHours(6);
 
     private static Timer? _heartbeatTimer;
+    private static BackgroundSyncCoordinator? _syncCoordinator;
 
     /// <summary>
-    /// Fires one background heartbeat round (fire-and-forget). Only reads local storage
-    /// and talks to the API — no Revit API on the thread pool. Any exception becomes a
-    /// WARN with the error type (never the raw message).
+    /// Fires one background sync/heartbeat round (fire-and-forget). Only reads local storage
+    /// and talks to the API — no Revit API on the thread pool.
     /// </summary>
-    private static void RunHeartbeat()
+    private static void RunBackgroundSync(BackgroundSyncCoordinator coordinator)
     {
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                string? token = LeaseStorage.LoadMasterLease();
-                if (!string.IsNullOrWhiteSpace(token))
-                {
-                    var client = new ConnectorApiClient();
-                    var heartbeat = await client.ValidateHeartbeatAsync(token).ConfigureAwait(false);
-
-                    // M7: the logging decision (fixed text on the key/cache branches — never
-                    // a raw server message) lives in HeartbeatLog, covered by tests.
-                    string? warning = Diagnostics.HeartbeatLog.WarningMessage(heartbeat);
-                    if (warning != null)
-                    {
-                        Diagnostics.ConnectorLog.Write("WARN", warning);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                // Silent when offline — but leaves the cause traceable in the local log.
-                Diagnostics.ConnectorLog.Write("WARN", $"Heartbeat de lease interrompido: {ex.GetType().Name}.");
-            }
-        });
+        _ = Task.Run(() => coordinator.RunOnceAsync());
     }
 
     /// <summary>

@@ -30,6 +30,13 @@ public class ConnectorApiClient
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// Friendly message shown whenever the user session token is expired or rejected by the API.
+    /// Never exposes raw server text such as "Invalid token.".
+    /// </summary>
+    internal const string SessionExpiredMessage =
+        "Sua sessão expirou. Entre com sua conta novamente.";
+
+    /// <summary>
     /// Fixed message for when the Machine ID cannot be derived: without it no licensing
     /// call can address this machine (fail-closed).
     /// </summary>
@@ -137,7 +144,15 @@ public class ConnectorApiClient
 
             if (!response.IsSuccessStatusCode)
             {
-                var err = ExtractApiError(responseBody, (int)response.StatusCode);
+                int statusCode = (int)response.StatusCode;
+                var err = ExtractApiError(responseBody, statusCode);
+                if (IsSessionAuthError(statusCode, err.Code))
+                {
+                    // Clear only the expired session; the local master lease stays intact for offline seats.
+                    LeaseStorage.ClearSession();
+                    return SyncResult.Failed(SessionExpiredMessage, err.Code, isSessionExpired: true);
+                }
+
                 return SyncResult.Failed(err.Message, err.Code);
             }
 
@@ -231,7 +246,15 @@ public class ConnectorApiClient
 
             if (!response.IsSuccessStatusCode)
             {
-                var err = ExtractApiError(responseBody, (int)response.StatusCode);
+                int statusCode = (int)response.StatusCode;
+                var err = ExtractApiError(responseBody, statusCode);
+                if (IsSessionAuthError(statusCode, err.Code))
+                {
+                    // Clear only the expired session; the local master lease stays intact for offline seats.
+                    LeaseStorage.ClearSession();
+                    return SyncResult.Failed(SessionExpiredMessage, err.Code, isSessionExpired: true);
+                }
+
                 return SyncResult.Failed(err.Message, err.Code);
             }
 
@@ -310,7 +333,15 @@ public class ConnectorApiClient
 
             if (!response.IsSuccessStatusCode)
             {
-                var err = ExtractApiError(responseBody, (int)response.StatusCode);
+                int statusCode = (int)response.StatusCode;
+                var err = ExtractApiError(responseBody, statusCode);
+                if (IsSessionAuthError(statusCode, err.Code))
+                {
+                    // Clear only the expired session; the local master lease stays intact for offline seats.
+                    LeaseStorage.ClearSession();
+                    return SyncResult.Failed(SessionExpiredMessage, err.Code, isSessionExpired: true);
+                }
+
                 return SyncResult.Failed(err.Message, err.Code);
             }
 
@@ -528,12 +559,39 @@ public class ConnectorApiClient
         string userToken,
         CancellationToken cancellationToken = default)
     {
+        DownloadUrlResult result = await RequestDownloadUrlAsync(
+            slug,
+            versionPublicId,
+            filePublicId,
+            userToken,
+            cancellationToken).ConfigureAwait(false);
+        return result.Url;
+    }
+
+    /// <summary>
+    /// Requests a temporary signed download URL, distinguishing an expired/rejected user
+    /// session (HTTP 401 or auth error code — clears local session) from other failures.
+    /// Validates that the returned URL uses HTTPS. Never throws.
+    /// </summary>
+    /// <param name="slug">Product slug.</param>
+    /// <param name="versionPublicId">Public version id.</param>
+    /// <param name="filePublicId">Public file id.</param>
+    /// <param name="userToken">User session Bearer token.</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    /// <returns>Structured download URL result.</returns>
+    internal async Task<DownloadUrlResult> RequestDownloadUrlAsync(
+        string slug,
+        string versionPublicId,
+        string filePublicId,
+        string userToken,
+        CancellationToken cancellationToken = default)
+    {
         if (string.IsNullOrWhiteSpace(userToken) ||
             string.IsNullOrWhiteSpace(slug) ||
             string.IsNullOrWhiteSpace(versionPublicId) ||
             string.IsNullOrWhiteSpace(filePublicId))
         {
-            return null;
+            return DownloadUrlResult.Failed();
         }
 
         try
@@ -545,7 +603,16 @@ public class ConnectorApiClient
             var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
-                return null;
+                int statusCode = (int)response.StatusCode;
+                string responseBody = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                var err = ExtractApiError(responseBody, statusCode);
+                if (IsSessionAuthError(statusCode, err.Code))
+                {
+                    LeaseStorage.ClearSession();
+                    return DownloadUrlResult.SessionExpired(SessionExpiredMessage, err.Code);
+                }
+
+                return DownloadUrlResult.Failed(err.Code);
             }
 
             string json = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
@@ -558,16 +625,16 @@ public class ConnectorApiClient
                     Uri.TryCreate(downloadUrl, UriKind.Absolute, out var uri) &&
                     uri.Scheme == Uri.UriSchemeHttps)
                 {
-                    return downloadUrl;
+                    return DownloadUrlResult.Succeeded(downloadUrl);
                 }
             }
 
-            return null;
+            return DownloadUrlResult.Failed();
         }
         catch (Exception ex)
         {
             Diagnostics.ConnectorLog.Write("WARN", $"Falha ao obter URL de download: {ex.GetType().Name}.");
-            return null;
+            return DownloadUrlResult.Failed();
         }
     }
 
@@ -705,7 +772,7 @@ public class ConnectorApiClient
         string? mapped = code switch
         {
             "BAD_REQUEST" => "Os dados enviados foram recusados. Revise e tente novamente.",
-            "UNAUTHORIZED" => "Sua sessão expirou. Entre com sua conta novamente.",
+            "UNAUTHORIZED" or "INVALID_TOKEN" or "TOKEN_EXPIRED" or "SESSION_EXPIRED" => SessionExpiredMessage,
             "FORBIDDEN" => "Você não tem permissão para esta ação.",
             "NOT_FOUND" => "Serviço não encontrado. Verifique a conexão com a plataforma Node.aec.",
             "RATE_LIMITED" or "LICENSE_RATE_LIMITED" =>
@@ -729,6 +796,11 @@ public class ConnectorApiClient
             _ => null,
         };
 
+        if (string.IsNullOrWhiteSpace(mapped) && statusCode == 401)
+        {
+            mapped = SessionExpiredMessage;
+        }
+
         string message = !string.IsNullOrWhiteSpace(mapped)
             ? mapped!
             : !string.IsNullOrWhiteSpace(serverMessage)
@@ -738,6 +810,59 @@ public class ConnectorApiClient
                     : $"Servidor retornou código {statusCode}.";
 
         return new ApiErrorInfo(code, message);
+    }
+
+    /// <summary>
+    /// Identifies an authentication rejection on a user-session-authenticated endpoint
+    /// (HTTP 401 or a known auth error code such as <c>INVALID_TOKEN</c>).
+    /// </summary>
+    /// <param name="statusCode">HTTP status code returned by the API.</param>
+    /// <param name="code">Optional machine-readable error code from the JSON body.</param>
+    /// <returns><c>true</c> when the user session token was rejected.</returns>
+    internal static bool IsSessionAuthError(int statusCode, string? code)
+    {
+        if (statusCode == 401) return true;
+        if (string.IsNullOrWhiteSpace(code)) return false;
+
+        return string.Equals(code, "UNAUTHORIZED", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(code, "INVALID_TOKEN", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(code, "TOKEN_EXPIRED", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(code, "SESSION_EXPIRED", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Structured result of requesting a signed download URL from the platform API.
+    /// </summary>
+    internal sealed class DownloadUrlResult
+    {
+        /// <summary>Signed HTTPS download URL when the request succeeded; otherwise <c>null</c>.</summary>
+        public string? Url { get; }
+
+        /// <summary><c>true</c> when the API rejected the user session token (401 / auth code).</summary>
+        public bool IsSessionExpired { get; }
+
+        /// <summary>Optional machine-readable API error code.</summary>
+        public string? ErrorCode { get; }
+
+        /// <summary>Localized user-facing error message when the session expired.</summary>
+        public string? ErrorMessage { get; }
+
+        private DownloadUrlResult(string? url, bool isSessionExpired, string? errorCode, string? errorMessage)
+        {
+            Url = url;
+            IsSessionExpired = isSessionExpired;
+            ErrorCode = errorCode;
+            ErrorMessage = errorMessage;
+        }
+
+        /// <summary>Creates a successful result with the validated HTTPS URL.</summary>
+        public static DownloadUrlResult Succeeded(string url) => new(url, false, null, null);
+
+        /// <summary>Creates a session-expired failure result.</summary>
+        public static DownloadUrlResult SessionExpired(string message, string? errorCode = null) => new(null, true, errorCode, message);
+
+        /// <summary>Creates a generic non-auth failure result.</summary>
+        public static DownloadUrlResult Failed(string? errorCode = null) => new(null, false, errorCode, null);
     }
 
     /// <summary>
