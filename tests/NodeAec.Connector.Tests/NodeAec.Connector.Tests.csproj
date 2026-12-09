@@ -45,6 +45,7 @@
     <Compile Include="..\..\src\NodeAec.Connector\Updates\UpdatePackageVerifier.cs" Link="LinkedSources\Updates\UpdatePackageVerifier.cs" />
     <Compile Include="..\..\src\NodeAec.Connector\Plugins\PluginInventory.cs" Link="LinkedSources\Plugins\PluginInventory.cs" />
     <Compile Include="..\..\src\NodeAec.Connector\Plugins\InstalledBundleScanner.cs" Link="LinkedSources\Plugins\InstalledBundleScanner.cs" />
+    <Compile Include="..\..\src\NodeAec.Connector\Plugins\PluginUninstaller.cs" Link="LinkedSources\Plugins\PluginUninstaller.cs" />
   </ItemGroup>
 
 </Project>

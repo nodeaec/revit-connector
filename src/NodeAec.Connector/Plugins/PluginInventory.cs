@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Xml;
+using NodeAec.Connector.Config;
 using NodeAec.Connector.Models;
 using NodeAec.Connector.Updates;
 
@@ -304,6 +305,22 @@ internal static class PluginInventory
             .OrderBy(r => r.Name, StringComparer.CurrentCultureIgnoreCase));
 
         return rows;
+    }
+
+    /// <summary>
+    /// Whether the row offers "Desinstalar": only an installed Node.aec bundle whose slug is
+    /// valid and is not the Connector's own (the Connector is removed by its own Setup, never
+    /// by the plugin list).
+    /// </summary>
+    /// <param name="row">The row, possibly <c>null</c>.</param>
+    /// <returns><c>true</c> when the row may be uninstalled.</returns>
+    internal static bool CanUninstall(PluginRow row)
+    {
+        return row != null &&
+               row.State == InstallState.Installed &&
+               row.Installed != null &&
+               ProductSlugs.IsValid(row.Slug) &&
+               !string.Equals(row.Slug, ConnectorConfig.ProductSlug, StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
