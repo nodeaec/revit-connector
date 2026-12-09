@@ -60,4 +60,50 @@ public class LoginRequirementTests : IDisposable
     {
         Assert.False(LoginRequirement.HasLoginEmail(null));
     }
+
+    [Fact]
+    public void Evaluate_ExpiredJwt_ReturnsExpiredAndNotLoggedIn()
+    {
+        var now = new DateTimeOffset(2026, 12, 8, 12, 0, 0, TimeSpan.Zero);
+        string expiredJwt = TestHelpers.CreateUserSessionJwt("u1", "arquiteta@escritorio.com.br", "Maria", now.AddSeconds(-1));
+        var session = ("Maria", "arquiteta@escritorio.com.br", expiredJwt);
+
+        Assert.Equal(SessionState.Expired, LoginRequirement.Evaluate(session, now));
+        Assert.False(LoginRequirement.HasLoginEmail(session));
+    }
+
+    [Fact]
+    public void Evaluate_ExactExpirationBoundary_TreatsAtOrPastExpAsExpired()
+    {
+        var exp = new DateTimeOffset(2026, 12, 8, 12, 0, 0, TimeSpan.Zero);
+        string jwt = TestHelpers.CreateUserSessionJwt("u1", "arquiteta@escritorio.com.br", "Maria", exp);
+        var session = ("Maria", "arquiteta@escritorio.com.br", jwt);
+
+        Assert.Equal(SessionState.Active, LoginRequirement.Evaluate(session, exp.AddSeconds(-1)));
+        Assert.Equal(SessionState.Expired, LoginRequirement.Evaluate(session, exp));
+        Assert.Equal(SessionState.Expired, LoginRequirement.Evaluate(session, exp.AddSeconds(1)));
+    }
+
+    [Fact]
+    public void Evaluate_BlankToken_ReturnsLoggedOut()
+    {
+        var session = ("Maria", "arquiteta@escritorio.com.br", "   ");
+
+        Assert.Equal(SessionState.LoggedOut, LoginRequirement.Evaluate(session));
+        Assert.False(LoginRequirement.HasLoginEmail(session));
+    }
+
+    [Fact]
+    public void GetSessionState_SavedExpiredSession_ReturnsExpiredAndIsLoggedInIsFalse()
+    {
+        string expiredJwt = TestHelpers.CreateUserSessionJwt(
+            "u1",
+            "arquiteta@escritorio.com.br",
+            "Maria",
+            DateTimeOffset.UtcNow.AddDays(-7));
+        Assert.True(LeaseStorage.SaveSession("arquiteta@escritorio.com.br", expiredJwt, "Maria"));
+
+        Assert.Equal(SessionState.Expired, LoginRequirement.GetSessionState());
+        Assert.False(LoginRequirement.IsLoggedIn());
+    }
 }

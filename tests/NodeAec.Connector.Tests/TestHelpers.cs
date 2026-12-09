@@ -266,13 +266,15 @@ public static class TestHelpers
     }
 
     /// <summary>
-    /// Monta um JWT de sessão de usuário com as claims id/email/name emitidas
-    /// pela plataforma (cf. createSessionToken na API), sem validar assinatura.
+    /// Monta um JWT de sessão de usuário com as claims id/email/name (e opcionalmente exp)
+    /// emitidas pela plataforma (cf. createSessionToken na API), sem validar assinatura.
     /// </summary>
-    public static string CreateUserSessionJwt(string id, string email, string name)
+    public static string CreateUserSessionJwt(string id, string email, string name, DateTimeOffset? expiresAt = null)
     {
         var header = new { alg = "RS256", typ = "JWT" };
-        var payload = new { id, email, name };
+        object payload = expiresAt.HasValue
+            ? new { id, email, name, exp = expiresAt.Value.ToUnixTimeSeconds() }
+            : new { id, email, name };
 
         string headerBase64 = ToBase64Url(JsonSerializer.Serialize(header));
         string payloadBase64 = ToBase64Url(JsonSerializer.Serialize(payload));

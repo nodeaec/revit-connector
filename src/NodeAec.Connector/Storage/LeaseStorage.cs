@@ -267,6 +267,50 @@ public static class LeaseStorage
     }
 
     /// <summary>
+    /// Extracts the <c>exp</c> claim from a JWT payload without verifying the signature.
+    /// Returns <c>null</c> when the token is not a JWT, has no numeric <c>exp</c> claim,
+    /// or carries an out-of-range future timestamp. Non-positive values map to Unix epoch
+    /// so they are treated as expired without throwing.
+    /// </summary>
+    /// <param name="token">Raw JWT string (or null/empty).</param>
+    /// <returns>The parsed expiration instant, or <c>null</c> when unavailable.</returns>
+    public static DateTimeOffset? TryGetJwtExpiration(string? token)
+    {
+        var json = DecodeJwtPayloadJson(token);
+        if (json == null) return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            if (!doc.RootElement.TryGetProperty("exp", out var expElem)) return null;
+            if (expElem.ValueKind != JsonValueKind.Number || !expElem.TryGetInt64(out long expSeconds)) return null;
+
+            if (expSeconds <= 0) return DateTimeOffset.FromUnixTimeSeconds(0);
+            if (expSeconds >= 4102444800) return null;
+            return DateTimeOffset.FromUnixTimeSeconds(expSeconds);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Reports whether a user session JWT has a local <c>exp</c> claim that has already
+    /// elapsed at <paramref name="now"/>. Tokens without an <c>exp</c> claim return
+    /// <c>false</c> (their validity is confirmed on the next API call).
+    /// </summary>
+    /// <param name="token">Saved user session JWT.</param>
+    /// <param name="now">Reference UTC instant (defaults to <see cref="DateTimeOffset.UtcNow"/>).</param>
+    /// <returns><c>true</c> when the JWT <c>exp</c> is at or before <paramref name="now"/>.</returns>
+    public static bool IsSessionTokenExpired(string? token, DateTimeOffset? now = null)
+    {
+        DateTimeOffset? expiresAt = TryGetJwtExpiration(token);
+        return expiresAt.HasValue && expiresAt.Value <= (now ?? DateTimeOffset.UtcNow);
+    }
+
+    /// <summary>
     /// Returns the payload (middle base64url segment) of a JWT as JSON,
     /// or <c>null</c> when the token is not a usable JWT.
     /// </summary>

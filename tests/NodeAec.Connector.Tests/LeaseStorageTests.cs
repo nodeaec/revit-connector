@@ -131,4 +131,30 @@ public class LeaseStorageTests : IDisposable
         Assert.False(LeaseStorage.SaveMasterLease("   "));
         Assert.Null(LeaseStorage.LoadMasterLease());
     }
+
+    [Fact]
+    public void TryGetJwtExpiration_ParsesValidExpAndHandlesMissingOrMalformed()
+    {
+        var expected = new DateTimeOffset(2026, 12, 15, 10, 0, 0, TimeSpan.Zero);
+        string withExp = TestHelpers.CreateUserSessionJwt("u1", "a@b.com", "Ana", expected);
+        string withoutExp = TestHelpers.CreateUserSessionJwt("u1", "a@b.com", "Ana");
+
+        Assert.Equal(expected, LeaseStorage.TryGetJwtExpiration(withExp));
+        Assert.Null(LeaseStorage.TryGetJwtExpiration(withoutExp));
+        Assert.Null(LeaseStorage.TryGetJwtExpiration("not-a-jwt"));
+        Assert.Null(LeaseStorage.TryGetJwtExpiration(null));
+    }
+
+    [Fact]
+    public void IsSessionTokenExpired_DistinguishesPastFutureAndMissingExp()
+    {
+        var now = new DateTimeOffset(2026, 12, 8, 12, 0, 0, TimeSpan.Zero);
+        string expired = TestHelpers.CreateUserSessionJwt("u1", "a@b.com", "Ana", now.AddMinutes(-1));
+        string valid = TestHelpers.CreateUserSessionJwt("u1", "a@b.com", "Ana", now.AddMinutes(1));
+        string noExp = TestHelpers.CreateUserSessionJwt("u1", "a@b.com", "Ana");
+
+        Assert.True(LeaseStorage.IsSessionTokenExpired(expired, now));
+        Assert.False(LeaseStorage.IsSessionTokenExpired(valid, now));
+        Assert.False(LeaseStorage.IsSessionTokenExpired(noExp, now));
+    }
 }
