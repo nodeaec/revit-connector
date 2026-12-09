@@ -198,6 +198,8 @@ public class ConnectorApiClient
                 return SyncResult.Failed("Suas licenças foram recebidas, mas não puderam ser salvas neste computador. Verifique as permissões do usuário e tente novamente.");
             }
 
+            SessionSyncState.MarkMasterSyncSucceeded();
+
             SyncResult synced = SyncResult.Succeeded(leaseToken, entitlements, expiresAt, granted, total);
             synced.KeysVerified = verdict == LeaseVerdict.Verified;
             synced.JwksRefreshed = jwksRefreshed;

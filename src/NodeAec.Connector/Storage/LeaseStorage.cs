@@ -221,6 +221,7 @@ public static class LeaseStorage
     public static void MarkSessionExpired()
     {
         ClearSession();
+        Client.SessionSyncState.Reset();
         try
         {
             WriteAllBytesAtomic(GetSessionExpiredMarkerPath(), Encoding.ASCII.GetBytes("1"));
@@ -269,6 +270,7 @@ public static class LeaseStorage
         ClearMasterLease();
         ClearSession();
         ClearSessionExpiredMarker();
+        Client.SessionSyncState.Reset();
     }
 
     /// <summary>

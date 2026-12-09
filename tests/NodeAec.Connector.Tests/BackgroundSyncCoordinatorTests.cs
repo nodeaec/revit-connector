@@ -38,10 +38,12 @@ public class BackgroundSyncCoordinatorTests : IDisposable
         _testPin = TestHelpers.WithTestLicensePin();
         _machineGuid = TestHelpers.WithMachineGuid("bg-sync-test-machine-guid");
         _machineId = TestHelpers.CurrentMachineId();
+        SessionSyncState.Reset();
     }
 
     public void Dispose()
     {
+        SessionSyncState.Reset();
         _machineGuid.Dispose();
         _testPin.Dispose();
         LeaseStorage.SetCustomBasePath(null);
@@ -120,8 +122,10 @@ public class BackgroundSyncCoordinatorTests : IDisposable
         var coordinator = new BackgroundSyncCoordinator(() => new ConnectorApiClient("https://api.test", httpClient), () => now);
 
         // First tick (startup): performs master sync and discovers the new product.
+        Assert.False(SessionSyncState.HasSyncedInSession);
         BackgroundSyncAction first = await coordinator.RunOnceAsync();
         Assert.Equal(BackgroundSyncAction.MasterSync, first);
+        Assert.True(SessionSyncState.HasSyncedInSession);
         Assert.Equal(1, masterSyncCalls);
         Assert.Equal(0, heartbeatCalls);
 
@@ -205,6 +209,7 @@ public class BackgroundSyncCoordinatorTests : IDisposable
         BackgroundSyncAction action = await coordinator.RunOnceAsync();
 
         Assert.Equal(BackgroundSyncAction.MasterSync, action);
+        Assert.False(SessionSyncState.HasSyncedInSession);
         Assert.Equal(oldLease, LeaseStorage.LoadMasterLease());
     }
 
@@ -247,6 +252,7 @@ public class BackgroundSyncCoordinatorTests : IDisposable
 
         await coordinator.RunOnceAsync();
 
+        Assert.False(SessionSyncState.HasSyncedInSession);
         Assert.Equal(oldLease, LeaseStorage.LoadMasterLease());
     }
 
@@ -279,6 +285,7 @@ public class BackgroundSyncCoordinatorTests : IDisposable
 
         await coordinator.RunOnceAsync();
 
+        Assert.False(SessionSyncState.HasSyncedInSession);
         Assert.Null(LeaseStorage.LoadSession());
         Assert.Equal(oldLease, LeaseStorage.LoadMasterLease());
         Assert.True(LeaseStorage.HasExpiredSessionMarker());
@@ -363,6 +370,66 @@ public class BackgroundSyncCoordinatorTests : IDisposable
 
         Assert.Equal(1, masterSyncCalls);
         Assert.Equal(1, actions.Count(a => a == BackgroundSyncAction.MasterSync));
+    }
+
+    [Fact]
+    public async Task SessionSyncState_BecomesAuthoritativeOnMasterSyncAndResetsOnLogoutOrExpiry()
+    {
+        var now = new DateTimeOffset(2026, 12, 8, 12, 0, 0, TimeSpan.Zero);
+        string updatedLease = TestHelpers.CreateMasterLeaseJwt(
+            "usr_23",
+            _machineId,
+            now.AddDays(30),
+            new List<EntitlementItem> { new() { Slug = "plugin-a", Name = "Plugin A", Status = "active" } });
+        string validSessionJwt = TestHelpers.CreateUserSessionJwt("usr_23", "maria@escritorio.com.br", "Maria", now.AddDays(5));
+        Assert.True(LeaseStorage.SaveSession("maria@escritorio.com.br", validSessionJwt, "Maria"));
+
+        int notifications = 0;
+        Action onCompleted = () => Interlocked.Increment(ref notifications);
+        SessionSyncState.MasterSyncCompleted += onCompleted;
+        try
+        {
+            Assert.False(SessionSyncState.HasSyncedInSession);
+
+            var handler = new MockHttpMessageHandler(req =>
+            {
+                if (req.RequestUri!.AbsolutePath == "/license/jwks") return JwksResponse();
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        success = true,
+                        leaseToken = updatedLease,
+                        grantedCount = 1,
+                        totalCount = 1,
+                    }))
+                };
+            });
+
+            using var httpClient = new HttpClient(handler);
+            var client = new ConnectorApiClient("https://api.test", httpClient);
+
+            SyncResult sync = await client.SyncMasterEntitlementsAsync(validSessionJwt);
+            Assert.True(sync.Success);
+            Assert.True(SessionSyncState.HasSyncedInSession);
+            Assert.Equal(1, notifications);
+
+            // Explicit sign-out resets the session sync state.
+            LeaseStorage.ClearAll();
+            Assert.False(SessionSyncState.HasSyncedInSession);
+
+            // Re-sync marks authoritative again, then 401/expiry resets it.
+            SyncResult resync = await client.SyncMasterEntitlementsAsync(validSessionJwt);
+            Assert.True(resync.Success);
+            Assert.True(SessionSyncState.HasSyncedInSession);
+
+            LeaseStorage.MarkSessionExpired();
+            Assert.False(SessionSyncState.HasSyncedInSession);
+        }
+        finally
+        {
+            SessionSyncState.MasterSyncCompleted -= onCompleted;
+        }
     }
 
     private sealed class AsyncMockHttpMessageHandler : HttpMessageHandler

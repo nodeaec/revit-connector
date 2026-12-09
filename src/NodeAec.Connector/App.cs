@@ -138,6 +138,7 @@ public class App : IExternalApplication
         // (running a once-per-session master sync when the session is valid so new licenses arrive
         // automatically) and renews the lease every 6 h. Failure/offline simply waits for the next
         // firing with the previous lease preserved. Atomic swaps avoid stacked timers on add-in reload.
+        SessionSyncState.Reset();
         var coordinator = new BackgroundSyncCoordinator();
         Interlocked.Exchange(ref _syncCoordinator, coordinator);
         var heartbeatTimer = new Timer(_ => RunBackgroundSync(coordinator), null, TimeSpan.Zero, HeartbeatPeriod);

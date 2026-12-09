@@ -34,6 +34,7 @@
     <Compile Include="..\..\src\NodeAec.Connector\Auth\LoginRequirement.cs" Link="LinkedSources\Auth\LoginRequirement.cs" />
     <Compile Include="..\..\src\NodeAec.Connector\Client\ConnectorApiClient.cs" Link="LinkedSources\Client\ConnectorApiClient.cs" />
     <Compile Include="..\..\src\NodeAec.Connector\Client\BackgroundSyncCoordinator.cs" Link="LinkedSources\Client\BackgroundSyncCoordinator.cs" />
+    <Compile Include="..\..\src\NodeAec.Connector\Client\SessionSyncState.cs" Link="LinkedSources\Client\SessionSyncState.cs" />
     <Compile Include="..\..\src\NodeAec.Connector\Client\ProductLinks.cs" Link="LinkedSources\Client\ProductLinks.cs" />
     <Compile Include="..\..\src\NodeAec.Connector\Diagnostics\HeartbeatLog.cs" Link="LinkedSources\Diagnostics\HeartbeatLog.cs" />
     <Compile Include="..\..\src\NodeAec.Connector\UI\RibbonDecisions.cs" Link="LinkedSources\UI\RibbonDecisions.cs" />
