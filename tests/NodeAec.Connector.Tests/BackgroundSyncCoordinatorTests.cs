@@ -6,10 +6,13 @@ using System.Net;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
+using NodeAec.Connector.Auth;
 using NodeAec.Connector.Client;
 using NodeAec.Connector.Models;
 using NodeAec.Connector.Storage;
+using NodeAec.Connector.UI;
 using Org.BouncyCastle.Crypto.Parameters;
 using Xunit;
 
@@ -278,6 +281,103 @@ public class BackgroundSyncCoordinatorTests : IDisposable
 
         Assert.Null(LeaseStorage.LoadSession());
         Assert.Equal(oldLease, LeaseStorage.LoadMasterLease());
+        Assert.True(LeaseStorage.HasExpiredSessionMarker());
+        Assert.Equal(SessionState.Expired, LoginRequirement.GetSessionState());
+
+        // Simulates opening a brand-new ConnectorWindow after the background 401:
+        // must show expired state with login CTA, never "Tudo certo".
+        var payload = LeaseStorage.ParseJwtPayload(oldLease);
+        bool isSessionExpired = LoginRequirement.GetSessionState() == SessionState.Expired;
+        var (statusText, tone) = UiState.LicenseStatus(oldLease, payload, isSessionExpired);
+        Assert.Equal(UiState.SessionExpiredStatusText, statusText);
+        Assert.Equal(LicenseStatusTone.Warning, tone);
+        Assert.DoesNotContain("Tudo certo", statusText);
+        var account = UiState.Account(null, null, isSessionExpired);
+        Assert.Equal("Sua sessão expirou", account.Title);
+        Assert.True(account.ShowLogin);
+        Assert.Equal(PluginsView.SessionExpired, UiState.PluginsBranch(LoginRequirement.GetSessionState(), payload!.Entitlements.Count));
+    }
+
+    [Fact]
+    public async Task RunOnceAsync_ConcurrentCalls_InvokesMasterSyncAtMostOnce()
+    {
+        var now = new DateTimeOffset(2026, 12, 8, 12, 0, 0, TimeSpan.Zero);
+        string existingLease = TestHelpers.CreateMasterLeaseJwt(
+            "usr_23",
+            _machineId,
+            now.AddDays(20),
+            new List<EntitlementItem> { new() { Slug = "plugin-antigo", Status = "active" } });
+        Assert.True(LeaseStorage.SaveMasterLease(existingLease));
+        string validSessionJwt = TestHelpers.CreateUserSessionJwt("usr_23", "maria@escritorio.com.br", "Maria", now.AddDays(5));
+        Assert.True(LeaseStorage.SaveSession("maria@escritorio.com.br", validSessionJwt, "Maria"));
+
+        int masterSyncCalls = 0;
+        var masterSyncEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseMasterSync = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new AsyncMockHttpMessageHandler(async req =>
+        {
+            string path = req.RequestUri!.AbsolutePath;
+            if (path == "/license/jwks")
+            {
+                return JwksResponse();
+            }
+
+            if (path == "/account/entitlements/lease")
+            {
+                Interlocked.Increment(ref masterSyncCalls);
+                masterSyncEntered.TrySetResult(true);
+                await releaseMasterSync.Task.ConfigureAwait(false);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        success = true,
+                        leaseToken = existingLease,
+                        grantedCount = 1,
+                        totalCount = 1,
+                    }))
+                };
+            }
+
+            if (path == "/license/validate")
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new { success = true, valid = true }))
+                };
+            }
+
+            throw new InvalidOperationException($"Unexpected endpoint: {path}");
+        });
+
+        using var httpClient = new HttpClient(handler);
+        var coordinator = new BackgroundSyncCoordinator(() => new ConnectorApiClient("https://api.test", httpClient), () => now);
+
+        Task<BackgroundSyncAction> first = Task.Run(() => coordinator.RunOnceAsync());
+        await masterSyncEntered.Task;
+        Task<BackgroundSyncAction> second = Task.Run(() => coordinator.RunOnceAsync());
+        releaseMasterSync.TrySetResult(true);
+
+        BackgroundSyncAction[] actions = await Task.WhenAll(first, second);
+
+        Assert.Equal(1, masterSyncCalls);
+        Assert.Equal(1, actions.Count(a => a == BackgroundSyncAction.MasterSync));
+    }
+
+    private sealed class AsyncMockHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, Task<HttpResponseMessage>> _responder;
+
+        public AsyncMockHttpMessageHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder)
+        {
+            _responder = responder;
+        }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            return _responder(request);
+        }
     }
 
     private static HttpResponseMessage JwksResponse()

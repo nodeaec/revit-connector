@@ -647,7 +647,9 @@ public class ConnectorWindow : Window
     {
         // 1. Account row
         var session = LeaseStorage.LoadSession();
-        SessionState storedState = LoginRequirement.Evaluate(session);
+        SessionState storedState = LoginRequirement.Evaluate(
+            session,
+            hasExpiredMarker: LeaseStorage.HasExpiredSessionMarker());
         if (storedState == SessionState.Active)
         {
             _sessionExpired = false;
@@ -801,7 +803,7 @@ public class ConnectorWindow : Window
 
     private FrameworkElement BuildPluginRow(PluginRow item, DateTimeOffset now, bool isLast)
     {
-        var (statusText, tone) = UiState.RowStatus(item, now);
+        var (statusText, tone) = UiState.RowStatus(item, now, sessionExpired: _sessionState == SessionState.Expired);
         (Color fill, Color ink) = tone switch
         {
             PluginTone.Ok => (UiTheme.GoodSoft, UiTheme.Good),
@@ -1059,7 +1061,9 @@ public class ConnectorWindow : Window
     private static (string? Token, bool IsExpired) TryGetActiveSessionToken()
     {
         var session = LeaseStorage.LoadSession();
-        SessionState state = LoginRequirement.Evaluate(session);
+        SessionState state = LoginRequirement.Evaluate(
+            session,
+            hasExpiredMarker: LeaseStorage.HasExpiredSessionMarker());
         return state switch
         {
             SessionState.Active => (session!.Value.Token, false),
@@ -1069,12 +1073,13 @@ public class ConnectorWindow : Window
     }
 
     /// <summary>
-    /// Clears the local session, marks the window as session-expired, shows friendly feedback,
-    /// and redraws the window so the login CTA and warning strip appear immediately.
+    /// Clears the local session, persists the expired-session marker, marks the window as
+    /// session-expired, shows friendly feedback, and redraws the window so the login CTA and
+    /// warning strip appear immediately.
     /// </summary>
     private void TransitionToSessionExpired()
     {
-        LeaseStorage.ClearSession();
+        LeaseStorage.MarkSessionExpired();
         _sessionExpired = true;
         SetFeedback(ConnectorApiClient.SessionExpiredMessage, UiTheme.Accent);
         RefreshUiFromStorage();
@@ -1225,10 +1230,12 @@ public class ConnectorWindow : Window
         try
         {
             var session = LeaseStorage.LoadSession();
-            SessionState sessionState = LoginRequirement.Evaluate(session);
+            SessionState sessionState = LoginRequirement.Evaluate(
+                session,
+                hasExpiredMarker: LeaseStorage.HasExpiredSessionMarker());
             if (sessionState == SessionState.Expired)
             {
-                LeaseStorage.ClearSession();
+                LeaseStorage.MarkSessionExpired();
                 _sessionExpired = true;
                 SetFeedback(ConnectorApiClient.SessionExpiredMessage, UiTheme.Accent);
                 return;
@@ -1296,7 +1303,9 @@ public class ConnectorWindow : Window
                 _txtManualKey.Clear();
 
                 var session = LeaseStorage.LoadSession();
-                SessionState sessionState = LoginRequirement.Evaluate(session);
+                SessionState sessionState = LoginRequirement.Evaluate(
+                    session,
+                    hasExpiredMarker: LeaseStorage.HasExpiredSessionMarker());
                 if (sessionState == SessionState.Active)
                 {
                     SetFeedback("Chave ativada! Atualizando suas licenças...", UiTheme.Primary);
@@ -1315,7 +1324,7 @@ public class ConnectorWindow : Window
                 }
                 else if (sessionState == SessionState.Expired)
                 {
-                    LeaseStorage.ClearSession();
+                    LeaseStorage.MarkSessionExpired();
                     _sessionExpired = true;
                     SetFeedback("Chave ativada! Sua sessão expirou — entre com sua conta novamente para trazer suas licenças.", UiTheme.Accent);
                 }

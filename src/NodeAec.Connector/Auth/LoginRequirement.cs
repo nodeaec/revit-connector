@@ -30,34 +30,40 @@ public static class LoginRequirement
     /// </summary>
     public static bool IsLoggedIn()
     {
-        return Evaluate(LeaseStorage.LoadSession(), DateTimeOffset.UtcNow) == SessionState.Active;
+        return GetSessionState() == SessionState.Active;
     }
 
     /// <summary>
     /// Returns the local <see cref="SessionState"/> (<see cref="SessionState.LoggedOut"/>,
-    /// <see cref="SessionState.Active"/>, or <see cref="SessionState.Expired"/>).
+    /// <see cref="SessionState.Active"/>, or <see cref="SessionState.Expired"/>), including
+    /// persisted session-expiration markers left by background HTTP 401 rejections.
     /// </summary>
     public static SessionState GetSessionState()
     {
-        return Evaluate(LeaseStorage.LoadSession(), DateTimeOffset.UtcNow);
+        return Evaluate(LeaseStorage.LoadSession(), DateTimeOffset.UtcNow, LeaseStorage.HasExpiredSessionMarker());
     }
 
     /// <summary>
-    /// Classifies a loaded session purely from its fields and <paramref name="now"/>:
-    /// missing session, blank email, or blank token ⇒ <see cref="SessionState.LoggedOut"/>;
-    /// elapsed JWT <c>exp</c> ⇒ <see cref="SessionState.Expired"/>; otherwise
-    /// <see cref="SessionState.Active"/>.
+    /// Classifies a loaded session purely from its fields, <paramref name="now"/>, and an
+    /// optional persisted expired-session marker:
+    /// active session with non-expired token ⇒ <see cref="SessionState.Active"/>;
+    /// elapsed JWT <c>exp</c> or missing session with <paramref name="hasExpiredMarker"/> ⇒
+    /// <see cref="SessionState.Expired"/>; otherwise <see cref="SessionState.LoggedOut"/>.
     /// </summary>
     /// <param name="session">Loaded session, or <c>null</c> when no session is saved.</param>
     /// <param name="now">Reference UTC instant (defaults to <see cref="DateTimeOffset.UtcNow"/>).</param>
+    /// <param name="hasExpiredMarker">Whether a previous session was invalidated on disk (e.g. after a 401).</param>
     /// <returns>The classified local session state.</returns>
-    internal static SessionState Evaluate((string? Name, string? Email, string? Token)? session, DateTimeOffset? now = null)
+    internal static SessionState Evaluate(
+        (string? Name, string? Email, string? Token)? session,
+        DateTimeOffset? now = null,
+        bool hasExpiredMarker = false)
     {
         if (!session.HasValue ||
             string.IsNullOrWhiteSpace(session.Value.Email) ||
             string.IsNullOrWhiteSpace(session.Value.Token))
         {
-            return SessionState.LoggedOut;
+            return hasExpiredMarker ? SessionState.Expired : SessionState.LoggedOut;
         }
 
         if (LeaseStorage.IsSessionTokenExpired(session.Value.Token, now))

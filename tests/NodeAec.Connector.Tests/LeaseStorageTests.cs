@@ -31,17 +31,51 @@ public class LeaseStorageTests : IDisposable
     [Fact]
     public void ClearAll_RemovesBothMasterLeaseAndSession()
     {
-        // M7 — primitivo do logout: apaga lease E sessão. Escreve arquivos crus (sem
-        // DPAPI) porque o caminho testado é a limpeza, não a persistência criptográfica.
+        // M7 — primitivo do logout: apaga lease, sessão e marcador de sessão expirada.
+        // Escreve arquivos crus (sem DPAPI) porque o caminho testado é a limpeza, não a
+        // persistência criptográfica.
         File.WriteAllText(LeaseStorage.GetLeaseFilePath(), "dummy-lease");
         File.WriteAllText(LeaseStorage.GetSessionFilePath(), "dummy-session");
+        File.WriteAllText(LeaseStorage.GetSessionExpiredMarkerPath(), "1");
         Assert.True(File.Exists(LeaseStorage.GetLeaseFilePath()));
         Assert.True(File.Exists(LeaseStorage.GetSessionFilePath()));
+        Assert.True(LeaseStorage.HasExpiredSessionMarker());
 
         LeaseStorage.ClearAll();
 
         Assert.False(File.Exists(LeaseStorage.GetLeaseFilePath()));
         Assert.False(File.Exists(LeaseStorage.GetSessionFilePath()));
+        Assert.False(LeaseStorage.HasExpiredSessionMarker());
+    }
+
+    [Fact]
+    public void MarkSessionExpired_DeletesSessionWritesNonSecretMarkerAndPreservesLease()
+    {
+        string secretToken = "eyJ.secret-user-token-payload.sig";
+        Assert.True(LeaseStorage.SaveMasterLease("existing-valid-lease"));
+        Assert.True(LeaseStorage.SaveSession("maria@escritorio.com.br", secretToken, "Maria"));
+
+        LeaseStorage.MarkSessionExpired();
+
+        Assert.Null(LeaseStorage.LoadSession());
+        Assert.False(File.Exists(LeaseStorage.GetSessionFilePath()));
+        Assert.True(LeaseStorage.HasExpiredSessionMarker());
+        Assert.Equal("existing-valid-lease", LeaseStorage.LoadMasterLease());
+
+        string markerContent = File.ReadAllText(LeaseStorage.GetSessionExpiredMarkerPath());
+        Assert.DoesNotContain(secretToken, markerContent);
+        Assert.DoesNotContain("maria@escritorio.com.br", markerContent);
+    }
+
+    [Fact]
+    public void SaveSession_ClearsExpiredSessionMarker()
+    {
+        LeaseStorage.MarkSessionExpired();
+        Assert.True(LeaseStorage.HasExpiredSessionMarker());
+
+        Assert.True(LeaseStorage.SaveSession("maria@escritorio.com.br", "fresh-token", "Maria"));
+
+        Assert.False(LeaseStorage.HasExpiredSessionMarker());
     }
 
     [Fact]

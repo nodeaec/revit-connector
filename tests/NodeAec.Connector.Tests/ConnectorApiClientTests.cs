@@ -481,8 +481,13 @@ public class ConnectorApiClientTests : IDisposable
     public async Task SyncMasterEntitlementsAsync_401InvalidToken_ClearsSessionPreservesLeaseAndHidesRawMessage()
     {
         using var machineGuidScope = TestHelpers.WithMachineGuid("test-guid-401");
+        string existingLease = TestHelpers.CreateMasterLeaseJwt(
+            "usr_1",
+            TestHelpers.CurrentMachineId(),
+            DateTimeOffset.UtcNow.AddDays(20),
+            new List<EntitlementItem> { new() { Slug = "plugin-a", Status = "active" } });
         Assert.True(LeaseStorage.SaveSession("maria@escritorio.com.br", "expired-jwt", "Maria"));
-        Assert.True(LeaseStorage.SaveMasterLease("existing-valid-lease"));
+        Assert.True(LeaseStorage.SaveMasterLease(existingLease));
 
         var handler = new MockHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.Unauthorized)
         {
@@ -505,14 +510,30 @@ public class ConnectorApiClientTests : IDisposable
         Assert.Equal(ConnectorApiClient.SessionExpiredMessage, result.Message);
         Assert.DoesNotContain("Invalid token", result.Message);
         Assert.Null(LeaseStorage.LoadSession());
-        Assert.Equal("existing-valid-lease", LeaseStorage.LoadMasterLease());
+        Assert.Equal(existingLease, LeaseStorage.LoadMasterLease());
+
+        // Opening a fresh panel instance after a 401 must show SessionExpired, never "Tudo certo".
+        Assert.Equal(Auth.SessionState.Expired, Auth.LoginRequirement.GetSessionState());
+        var payload = LeaseStorage.ParseJwtPayload(existingLease);
+        var (statusText, tone) = UI.UiState.LicenseStatus(existingLease, payload, sessionExpired: Auth.LoginRequirement.GetSessionState() == Auth.SessionState.Expired);
+        Assert.Equal(UI.UiState.SessionExpiredStatusText, statusText);
+        Assert.Equal(UI.LicenseStatusTone.Warning, tone);
+        Assert.DoesNotContain("Tudo certo", statusText);
+        var account = UI.UiState.Account(null, null, sessionExpired: true);
+        Assert.Equal("Sua sessão expirou", account.Title);
+        Assert.True(account.ShowLogin);
     }
 
     [Fact]
     public async Task RequestDownloadUrlAsync_401InvalidToken_ClearsSessionAndFlagsExpired()
     {
+        string existingLease = TestHelpers.CreateMasterLeaseJwt(
+            "usr_1",
+            "machine-1",
+            DateTimeOffset.UtcNow.AddDays(20),
+            new List<EntitlementItem> { new() { Slug = "plugin-a", Status = "active" } });
         Assert.True(LeaseStorage.SaveSession("maria@escritorio.com.br", "expired-jwt", "Maria"));
-        Assert.True(LeaseStorage.SaveMasterLease("existing-valid-lease"));
+        Assert.True(LeaseStorage.SaveMasterLease(existingLease));
 
         var handler = new MockHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.Unauthorized)
         {
@@ -535,6 +556,14 @@ public class ConnectorApiClientTests : IDisposable
         Assert.Equal(ConnectorApiClient.SessionExpiredMessage, result.ErrorMessage);
         Assert.DoesNotContain("Invalid token", result.ErrorMessage);
         Assert.Null(LeaseStorage.LoadSession());
-        Assert.Equal("existing-valid-lease", LeaseStorage.LoadMasterLease());
+        Assert.Equal(existingLease, LeaseStorage.LoadMasterLease());
+
+        // Persisted expired state survives into a fresh ConnectorWindow instance.
+        Assert.Equal(Auth.SessionState.Expired, Auth.LoginRequirement.GetSessionState());
+        var payload = LeaseStorage.ParseJwtPayload(existingLease);
+        var (statusText, tone) = UI.UiState.LicenseStatus(existingLease, payload, sessionExpired: Auth.LoginRequirement.GetSessionState() == Auth.SessionState.Expired);
+        Assert.Equal(UI.UiState.SessionExpiredStatusText, statusText);
+        Assert.Equal(UI.LicenseStatusTone.Warning, tone);
+        Assert.DoesNotContain("Tudo certo", statusText);
     }
 }

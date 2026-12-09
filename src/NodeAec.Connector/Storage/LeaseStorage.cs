@@ -43,6 +43,7 @@ public static class LeaseStorage
 
     public static string GetLeaseFilePath() => Path.Combine(GetBaseDirectory(), "entitlements.lease");
     public static string GetSessionFilePath() => Path.Combine(GetBaseDirectory(), "session.json");
+    public static string GetSessionExpiredMarkerPath() => Path.Combine(GetBaseDirectory(), "session.expired");
 
     /// <summary>
     /// Saves the master lease JWT encrypted with DPAPI.
@@ -145,6 +146,7 @@ public static class LeaseStorage
         try
         {
             WriteAllBytesAtomic(path, bytesToWrite);
+            ClearSessionExpiredMarker();
             return true;
         }
         catch (Exception ex)
@@ -198,7 +200,7 @@ public static class LeaseStorage
     }
 
     /// <summary>
-    /// Clears the user session.
+    /// Clears the user session file (<c>session.json</c>) without modifying the local master lease.
     /// </summary>
     public static void ClearSession()
     {
@@ -210,14 +212,63 @@ public static class LeaseStorage
     }
 
     /// <summary>
-    /// Wipes the whole account state — master lease + session. It is the logout primitive of
-    /// <c>ConnectorWindow</c>: signing out must never leave the product lease
-    /// behind, or the gate would keep validating with the session closed (M7 — covered by tests).
+    /// Clears the rejected/expired user session file and persists a non-secret state marker
+    /// (<c>session.expired</c>) so a newly opened Connector window — even in a new Revit
+    /// process — knows the session expired instead of falling back to <c>LoggedOut</c>.
+    /// Preserves <c>entitlements.lease</c> intact for offline seats and never writes tokens
+    /// or personal data to the marker file.
+    /// </summary>
+    public static void MarkSessionExpired()
+    {
+        ClearSession();
+        try
+        {
+            WriteAllBytesAtomic(GetSessionExpiredMarkerPath(), Encoding.ASCII.GetBytes("1"));
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.ConnectorLog.Write("WARN", $"Não foi possível registrar estado de sessão expirada: {ex.GetType().Name}.");
+        }
+    }
+
+    /// <summary>
+    /// Reports whether the persisted <c>session.expired</c> marker exists on disk.
+    /// </summary>
+    /// <returns><c>true</c> when a previous session was invalidated (e.g. HTTP 401) and the user has not signed in or logged out since.</returns>
+    public static bool HasExpiredSessionMarker()
+    {
+        try
+        {
+            return File.Exists(GetSessionExpiredMarkerPath());
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Removes the persisted <c>session.expired</c> marker, if present.
+    /// </summary>
+    public static void ClearSessionExpiredMarker()
+    {
+        var path = GetSessionExpiredMarkerPath();
+        if (File.Exists(path))
+        {
+            try { File.Delete(path); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Wipes the whole account state — master lease, session, and any expired-session marker.
+    /// It is the logout primitive of <c>ConnectorWindow</c>: signing out must never leave the
+    /// product lease behind, or the gate would keep validating with the session closed (M7 — covered by tests).
     /// </summary>
     public static void ClearAll()
     {
         ClearMasterLease();
         ClearSession();
+        ClearSessionExpiredMarker();
     }
 
     /// <summary>

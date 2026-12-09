@@ -148,8 +148,9 @@ public class ConnectorApiClient
                 var err = ExtractApiError(responseBody, statusCode);
                 if (IsSessionAuthError(statusCode, err.Code))
                 {
-                    // Clear only the expired session; the local master lease stays intact for offline seats.
-                    LeaseStorage.ClearSession();
+                    // Clear the expired session and persist a non-secret expired marker;
+                    // the local master lease stays intact for offline seats.
+                    LeaseStorage.MarkSessionExpired();
                     return SyncResult.Failed(SessionExpiredMessage, err.Code, isSessionExpired: true);
                 }
 
@@ -250,8 +251,12 @@ public class ConnectorApiClient
                 var err = ExtractApiError(responseBody, statusCode);
                 if (IsSessionAuthError(statusCode, err.Code))
                 {
-                    // Clear only the expired session; the local master lease stays intact for offline seats.
-                    LeaseStorage.ClearSession();
+                    // Never mark a never-logged-in user as expired on a key-activation endpoint.
+                    if (File.Exists(LeaseStorage.GetSessionFilePath()))
+                    {
+                        LeaseStorage.MarkSessionExpired();
+                    }
+
                     return SyncResult.Failed(SessionExpiredMessage, err.Code, isSessionExpired: true);
                 }
 
@@ -337,8 +342,13 @@ public class ConnectorApiClient
                 var err = ExtractApiError(responseBody, statusCode);
                 if (IsSessionAuthError(statusCode, err.Code))
                 {
-                    // Clear only the expired session; the local master lease stays intact for offline seats.
-                    LeaseStorage.ClearSession();
+                    // Only mark session expired if a saved user session existed; never confuse a
+                    // never-logged-in user with an expired session.
+                    if (File.Exists(LeaseStorage.GetSessionFilePath()))
+                    {
+                        LeaseStorage.MarkSessionExpired();
+                    }
+
                     return SyncResult.Failed(SessionExpiredMessage, err.Code, isSessionExpired: true);
                 }
 
@@ -608,7 +618,7 @@ public class ConnectorApiClient
                 var err = ExtractApiError(responseBody, statusCode);
                 if (IsSessionAuthError(statusCode, err.Code))
                 {
-                    LeaseStorage.ClearSession();
+                    LeaseStorage.MarkSessionExpired();
                     return DownloadUrlResult.SessionExpired(SessionExpiredMessage, err.Code);
                 }
 

@@ -106,4 +106,49 @@ public class LoginRequirementTests : IDisposable
         Assert.Equal(SessionState.Expired, LoginRequirement.GetSessionState());
         Assert.False(LoginRequirement.IsLoggedIn());
     }
+
+    [Fact]
+    public void GetSessionState_NeverLoggedIn_ReturnsLoggedOutNotExpired()
+    {
+        Assert.Equal(SessionState.LoggedOut, LoginRequirement.GetSessionState());
+        Assert.False(LoginRequirement.IsLoggedIn());
+    }
+
+    [Fact]
+    public void GetSessionState_AfterMarkSessionExpired_SurvivesMissingSessionFile()
+    {
+        string validJwt = TestHelpers.CreateUserSessionJwt(
+            "u1",
+            "arquiteta@escritorio.com.br",
+            "Maria",
+            DateTimeOffset.UtcNow.AddDays(5));
+        Assert.True(LeaseStorage.SaveSession("arquiteta@escritorio.com.br", validJwt, "Maria"));
+
+        LeaseStorage.MarkSessionExpired();
+
+        Assert.Null(LeaseStorage.LoadSession());
+        Assert.Equal(SessionState.Expired, LoginRequirement.GetSessionState());
+        Assert.False(LoginRequirement.IsLoggedIn());
+    }
+
+    [Fact]
+    public void GetSessionState_AfterReLoginOrExplicitLogout_LeavesExpiredState()
+    {
+        LeaseStorage.MarkSessionExpired();
+        Assert.Equal(SessionState.Expired, LoginRequirement.GetSessionState());
+
+        string freshJwt = TestHelpers.CreateUserSessionJwt(
+            "u1",
+            "arquiteta@escritorio.com.br",
+            "Maria",
+            DateTimeOffset.UtcNow.AddDays(5));
+        Assert.True(LeaseStorage.SaveSession("arquiteta@escritorio.com.br", freshJwt, "Maria"));
+        Assert.Equal(SessionState.Active, LoginRequirement.GetSessionState());
+
+        LeaseStorage.MarkSessionExpired();
+        Assert.Equal(SessionState.Expired, LoginRequirement.GetSessionState());
+
+        LeaseStorage.ClearAll();
+        Assert.Equal(SessionState.LoggedOut, LoginRequirement.GetSessionState());
+    }
 }

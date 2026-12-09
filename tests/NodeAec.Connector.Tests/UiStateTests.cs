@@ -344,4 +344,31 @@ public class UiStateTests
         Assert.Equal(PluginTone.SessionExpired, tone);
         Assert.DoesNotContain("Sem licença nesta conta", text);
     }
+
+    [Fact]
+    public void RowStatus_OwnedRow_WhenSessionExpired_PreservesEntitlementStatus()
+    {
+        var owned = Rows(Plugin("plugin-a", "2027-01-01T00:00:00Z"))[0];
+
+        var (text, tone) = UiState.RowStatus(owned, Now, sessionExpired: true);
+
+        Assert.Equal(PluginTone.Ok, tone);
+        Assert.StartsWith("Liberado até", text);
+    }
+
+    [Fact]
+    public void ConnectorWindow_BuildPluginRow_ForwardsSessionExpiredToRowStatus()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "NodeAec.Connector.sln")))
+        {
+            dir = dir.Parent;
+        }
+
+        Assert.NotNull(dir);
+        string windowPath = Path.Combine(dir!.FullName, "src", "NodeAec.Connector", "UI", "ConnectorWindow.cs");
+        string source = File.ReadAllText(windowPath);
+
+        Assert.Contains("UiState.RowStatus(item, now, sessionExpired:", source);
+    }
 }

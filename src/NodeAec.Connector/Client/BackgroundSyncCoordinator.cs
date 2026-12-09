@@ -70,7 +70,7 @@ internal sealed class BackgroundSyncCoordinator
         try
         {
             var session = LeaseStorage.LoadSession();
-            SessionState sessionState = LoginRequirement.Evaluate(session, _clock());
+            SessionState sessionState = LoginRequirement.Evaluate(session, _clock(), LeaseStorage.HasExpiredSessionMarker());
 
             // At most once per Revit session, when the local user session is still valid,
             // run a full master sync so licenses granted after the previous lease arrive automatically.
