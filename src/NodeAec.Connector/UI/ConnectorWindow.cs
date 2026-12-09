@@ -399,6 +399,11 @@ public class ConnectorWindow : Window
 
         RefreshUiFromStorage();
 
+        // If the startup background master sync finishes while this window is already open,
+        // redraw automatically so the strip and rows transition from pending-sync to authoritative.
+        SessionSyncState.MasterSyncCompleted += OnBackgroundMasterSyncCompleted;
+        Closed += (_, _) => SessionSyncState.MasterSyncCompleted -= OnBackgroundMasterSyncCompleted;
+
         // Every opening checks for a newer Connector, so users are offered the update when
         // they use it. One GET off the UI thread; nothing runs at Revit startup or on a timer.
         Loaded += async (s, e) => await WindowHandlerGuard.RunAsync(HandleCheckUpdatesAsync, ReportHandlerError);
@@ -619,6 +624,17 @@ public class ConnectorWindow : Window
         };
     }
 
+    private void OnBackgroundMasterSyncCompleted()
+    {
+        try
+        {
+            Dispatcher.BeginInvoke(new Action(RefreshUiFromStorage));
+        }
+        catch
+        {
+        }
+    }
+
     /// <summary>
     /// Refreshes all window sections from local storage.
     /// Guaranteed noexcept: an escaping exception kills the Revit process.
@@ -677,12 +693,13 @@ public class ConnectorWindow : Window
         }
 
         // 2. Status strip & plugins
+        bool isLoggedIn = effectiveState == SessionState.Active;
+        bool leaseSyncedInSession = !isLoggedIn || SessionSyncState.HasSyncedInSession;
         string? jwtToken = LeaseStorage.LoadMasterLease();
         var payload = string.IsNullOrWhiteSpace(jwtToken) ? null : LeaseStorage.ParseJwtPayload(jwtToken);
-        var (statusText, tone) = UiState.LicenseStatus(jwtToken, payload, isSessionExpired);
+        var (statusText, tone) = UiState.LicenseStatus(jwtToken, payload, isSessionExpired, leaseSyncedInSession);
         RenderStatusStrip(statusText, tone);
 
-        bool isLoggedIn = effectiveState == SessionState.Active;
         // Signed out with no local licenses — or when the session has expired — sign-in comes first.
         _btnSync.Visibility = isLoggedIn || (!isSessionExpired && !string.IsNullOrWhiteSpace(jwtToken))
             ? Visibility.Visible
@@ -751,8 +768,15 @@ public class ConnectorWindow : Window
                 return;
 
             default:
-                _rows = UiState.PluginsAttentionFirst(rows, now);
-                _txtPluginsSummary.Text = UiState.PluginsSummary(_rows, now, PluginInventory.UpdatesAvailable(_rows, _pluginReleases));
+                bool sessionExpired = _sessionState == SessionState.Expired;
+                bool leaseSyncedInSession = !IsLoggedIn || SessionSyncState.HasSyncedInSession;
+                _rows = UiState.PluginsAttentionFirst(rows, now, sessionExpired, leaseSyncedInSession);
+                _txtPluginsSummary.Text = UiState.PluginsSummary(
+                    _rows,
+                    now,
+                    PluginInventory.UpdatesAvailable(_rows, _pluginReleases),
+                    sessionExpired,
+                    leaseSyncedInSession);
                 _txtPluginsSummary.Visibility = Visibility.Visible;
                 _pluginFilter.Visibility = _rows.Count >= UiState.FilterThreshold ? Visibility.Visible : Visibility.Collapsed;
                 if (_pluginFilter.Visibility != Visibility.Visible)
@@ -803,11 +827,16 @@ public class ConnectorWindow : Window
 
     private FrameworkElement BuildPluginRow(PluginRow item, DateTimeOffset now, bool isLast)
     {
-        var (statusText, tone) = UiState.RowStatus(item, now, sessionExpired: _sessionState == SessionState.Expired);
+        var (statusText, tone) = UiState.RowStatus(
+            item,
+            now,
+            sessionExpired: _sessionState == SessionState.Expired,
+            leaseSyncedInSession: !IsLoggedIn || SessionSyncState.HasSyncedInSession);
         (Color fill, Color ink) = tone switch
         {
             PluginTone.Ok => (UiTheme.GoodSoft, UiTheme.Good),
             PluginTone.Expiring => (UiTheme.WarningSoft, UiTheme.Warning),
+            PluginTone.PendingSync => (UiTheme.WarningSoft, UiTheme.Warning),
             PluginTone.SessionExpired => (UiTheme.WarningSoft, UiTheme.Warning),
             PluginTone.NotOwned => (UiTheme.SoftBackground, UiTheme.TextSecondary),
             _ => (UiTheme.DangerSoft, UiTheme.Danger),

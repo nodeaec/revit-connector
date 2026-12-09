@@ -357,7 +357,7 @@ public class UiStateTests
     }
 
     [Fact]
-    public void ConnectorWindow_BuildPluginRow_ForwardsSessionExpiredToRowStatus()
+    public void ConnectorWindow_ForwardsSessionExpiredAndSyncStateToUiState()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         while (dir != null && !File.Exists(Path.Combine(dir.FullName, "NodeAec.Connector.sln")))
@@ -369,6 +369,153 @@ public class UiStateTests
         string windowPath = Path.Combine(dir!.FullName, "src", "NodeAec.Connector", "UI", "ConnectorWindow.cs");
         string source = File.ReadAllText(windowPath);
 
-        Assert.Contains("UiState.RowStatus(item, now, sessionExpired:", source);
+        Assert.Contains("sessionExpired: _sessionState == SessionState.Expired", source);
+        Assert.Contains("leaseSyncedInSession: !IsLoggedIn || SessionSyncState.HasSyncedInSession", source);
+        Assert.Contains("UiState.LicenseStatus(jwtToken, payload, isSessionExpired, leaseSyncedInSession)", source);
+    }
+
+    // ---------- Três causas: sessão expirada vs. lease não sincronizado na sessão vs. lease autoritativo ----------
+
+    [Fact]
+    public void RowStatus_InstalledWithoutLicense_WhenLeaseNotSyncedInSession_ShowsPendingSyncNotNotOwned()
+    {
+        var (text, tone) = UiState.RowStatus(InstalledOnly("novo-plugin"), Now, sessionExpired: false, leaseSyncedInSession: false);
+
+        Assert.Equal(UiState.PendingSyncRowText, text);
+        Assert.Equal(PluginTone.PendingSync, tone);
+        Assert.DoesNotContain("Sem licença nesta conta", text);
+    }
+
+    [Fact]
+    public void RowStatus_OwnedRow_WhenLeaseNotSyncedInSession_PreservesLicensedStatus()
+    {
+        var owned = Rows(Plugin("plugin-a", "2027-01-01T00:00:00Z"))[0];
+
+        var (text, tone) = UiState.RowStatus(owned, Now, sessionExpired: false, leaseSyncedInSession: false);
+
+        Assert.Equal(PluginTone.Ok, tone);
+        Assert.StartsWith("Liberado até", text);
+        Assert.DoesNotContain("Sem licença nesta conta", text);
+    }
+
+    [Fact]
+    public void RowStatus_NotGrantedInLease_WhenLeaseNotSyncedInSession_StillShowsNotGranted()
+    {
+        var item = Plugin("plugin-revogado");
+        item.Granted = false;
+        var row = Rows(item)[0];
+
+        var (text, tone) = UiState.RowStatus(row, Now, sessionExpired: false, leaseSyncedInSession: false);
+
+        Assert.Equal(("Não liberado", PluginTone.Problem), (text, tone));
+    }
+
+    [Fact]
+    public void RowStatus_SessionExpired_WinsOverNotSyncedInSession()
+    {
+        var (text, tone) = UiState.RowStatus(InstalledOnly("novo-plugin"), Now, sessionExpired: true, leaseSyncedInSession: false);
+
+        Assert.Equal(PluginTone.SessionExpired, tone);
+        Assert.DoesNotContain("Sem licença nesta conta", text);
+    }
+
+    [Fact]
+    public void LicenseStatus_ValidLocalLease_WhenNotSyncedInSession_WarnsInsteadOfTudoCerto()
+    {
+        var payload = new MasterLeasePayload { Exp = DateTimeOffset.UtcNow.AddDays(30).ToUnixTimeSeconds() };
+        string expectedDate = payload.ExpiresAt!.Value.ToString("dd/MM/yyyy");
+
+        var (text, tone) = UiState.LicenseStatus("valid-local-lease", payload, sessionExpired: false, leaseSyncedInSession: false);
+
+        Assert.Equal(LicenseStatusTone.Warning, tone);
+        Assert.Contains($"Licenças salvas válidas até {expectedDate}", text);
+        Assert.Contains("Atualizar licenças", text);
+        Assert.DoesNotContain("Tudo certo", text);
+    }
+
+    [Fact]
+    public void LicenseStatus_NoLease_WhenNotSyncedInSession_WarnsToSync()
+    {
+        var (text, tone) = UiState.LicenseStatus(null, payload: null, sessionExpired: false, leaseSyncedInSession: false);
+
+        Assert.Equal(UiState.PendingSyncNoLeaseStatusText, text);
+        Assert.Equal(LicenseStatusTone.Warning, tone);
+        Assert.DoesNotContain("Tudo certo", text);
+    }
+
+    [Fact]
+    public void LicenseStatus_SessionExpired_WinsOverNotSyncedInSession()
+    {
+        var payload = new MasterLeasePayload { Exp = DateTimeOffset.UtcNow.AddDays(30).ToUnixTimeSeconds() };
+
+        var (text, tone) = UiState.LicenseStatus("valid-local-lease", payload, sessionExpired: true, leaseSyncedInSession: false);
+
+        Assert.Equal(UiState.SessionExpiredStatusText, text);
+        Assert.Equal(LicenseStatusTone.Warning, tone);
+        Assert.DoesNotContain("Tudo certo", text);
+    }
+
+    [Fact]
+    public void PluginsSummary_WhenLeaseNotSyncedInSession_CountsPendingSyncNotSemLicenca()
+    {
+        var rows = Rows(Plugin("a"), Plugin("b"));
+        rows.Add(InstalledOnly("c"));
+
+        string summary = UiState.PluginsSummary(rows, Now, updatesAvailable: 0, sessionExpired: false, leaseSyncedInSession: false);
+
+        Assert.Equal("2 plugins · 2 liberados · 1 aguardando sincronização", summary);
+        Assert.DoesNotContain("sem licença", summary, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void PluginsAttentionFirst_WhenLeaseNotSyncedInSession_PlacesPendingSyncAfterOk()
+    {
+        var rows = Rows(
+            Plugin("ok-1", "2027-01-01T00:00:00Z"),
+            Plugin("vence", "2026-10-30T00:00:00Z"),
+            Plugin("bloqueado", status: "cancelled"));
+        rows.Insert(0, InstalledOnly("aguardando-sync"));
+
+        var ordered = UiState.PluginsAttentionFirst(rows, Now, sessionExpired: false, leaseSyncedInSession: false);
+
+        Assert.Equal(new[] { "bloqueado", "vence", "ok-1", "aguardando-sync" }, ordered.Select(r => r.Slug).ToArray());
+    }
+
+    [Fact]
+    public void Coherence_AllThreeCauses_StripAndRowsNeverContradict()
+    {
+        var payload = new MasterLeasePayload { Exp = DateTimeOffset.UtcNow.AddDays(25).ToUnixTimeSeconds() };
+        var licensedRow = Rows(Plugin("plugin-licenciado", "2027-01-01T00:00:00Z"))[0];
+        var installedOnlyRow = InstalledOnly("plugin-instalado-novo");
+
+        // 1. Sessão expirada: faixa âmbar, lista oculta, linha nunca diz "Sem licença nesta conta".
+        var expiredStrip = UiState.LicenseStatus("lease", payload, sessionExpired: true, leaseSyncedInSession: false);
+        var expiredMissingRow = UiState.RowStatus(installedOnlyRow, Now, sessionExpired: true, leaseSyncedInSession: false);
+        var expiredLicensedRow = UiState.RowStatus(licensedRow, Now, sessionExpired: true, leaseSyncedInSession: false);
+        Assert.Equal(LicenseStatusTone.Warning, expiredStrip.Tone);
+        Assert.DoesNotContain("Tudo certo", expiredStrip.Text);
+        Assert.Equal(PluginsView.SessionExpired, UiState.PluginsBranch(NodeAec.Connector.Auth.SessionState.Expired, 2));
+        Assert.DoesNotContain("Sem licença nesta conta", expiredMissingRow.Text);
+        Assert.DoesNotContain("Sem licença nesta conta", expiredLicensedRow.Text);
+
+        // 2. Lease não autoritativo na sessão: faixa âmbar (nunca "Tudo certo"), linha ausente diz não sincronizada, licenciado continua liberado.
+        var unsyncedStrip = UiState.LicenseStatus("lease", payload, sessionExpired: false, leaseSyncedInSession: false);
+        var unsyncedMissingRow = UiState.RowStatus(installedOnlyRow, Now, sessionExpired: false, leaseSyncedInSession: false);
+        var unsyncedLicensedRow = UiState.RowStatus(licensedRow, Now, sessionExpired: false, leaseSyncedInSession: false);
+        Assert.Equal(LicenseStatusTone.Warning, unsyncedStrip.Tone);
+        Assert.DoesNotContain("Tudo certo", unsyncedStrip.Text);
+        Assert.Contains("Atualizar licenças", unsyncedStrip.Text);
+        Assert.Equal(PluginTone.PendingSync, unsyncedMissingRow.Tone);
+        Assert.DoesNotContain("Sem licença nesta conta", unsyncedMissingRow.Text);
+        Assert.Equal(PluginTone.Ok, unsyncedLicensedRow.Tone);
+
+        // 3. Lease autoritativo após sync bem-sucedido na sessão: faixa verde "Tudo certo", linha ausente diz "Sem licença nesta conta", licenciado continua liberado.
+        var syncedStrip = UiState.LicenseStatus("lease", payload, sessionExpired: false, leaseSyncedInSession: true);
+        var syncedMissingRow = UiState.RowStatus(installedOnlyRow, Now, sessionExpired: false, leaseSyncedInSession: true);
+        var syncedLicensedRow = UiState.RowStatus(licensedRow, Now, sessionExpired: false, leaseSyncedInSession: true);
+        Assert.Equal(LicenseStatusTone.Ok, syncedStrip.Tone);
+        Assert.Contains("Tudo certo", syncedStrip.Text);
+        Assert.Equal(("Sem licença nesta conta", PluginTone.NotOwned), syncedMissingRow);
+        Assert.Equal(PluginTone.Ok, syncedLicensedRow.Tone);
     }
 }

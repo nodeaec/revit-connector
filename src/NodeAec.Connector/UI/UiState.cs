@@ -34,7 +34,10 @@ internal enum PluginTone
     /// <summary>Active with time to spare, or with no end date.</summary>
     Ok,
 
-    /// <summary>Installed on this computer, but not a product of this account.</summary>
+    /// <summary>Installed on this computer, but entitlements have not been synced in this Revit session yet.</summary>
+    PendingSync,
+
+    /// <summary>Installed on this computer, confirmed not owned by this account after an authoritative sync.</summary>
     NotOwned,
 
     /// <summary>Session expired — local lease may be stale so ownership cannot be asserted.</summary>
@@ -75,6 +78,13 @@ internal static class UiState
     /// <summary>Status strip text when the user session has expired.</summary>
     internal const string SessionExpiredStatusText =
         "Sua sessão expirou. Entre com sua conta novamente para atualizar suas licenças.";
+
+    /// <summary>Row status label for an installed plugin absent from a non-authoritative local lease.</summary>
+    internal const string PendingSyncRowText = "Licença não sincronizada";
+
+    /// <summary>Status strip text when signed in without a local lease and no sync has succeeded in this session.</summary>
+    internal const string PendingSyncNoLeaseStatusText =
+        "Licenças ainda não sincronizadas nesta sessão. Clique em Atualizar licenças.";
 
     /// <summary>Empty-state text of the plugin list.</summary>
     internal const string NoPluginsText = "Nenhum plugin vinculado à sua conta ainda.";
@@ -205,54 +215,93 @@ internal static class UiState
     }
 
     /// <summary>
-    /// Status label and tone of a row: the license status for owned products,
-    /// "Sem licença nesta conta" for a plugin installed here that the account does not own
-    /// (only when the session is active — with an expired session, ownership cannot be
-    /// asserted from a potentially stale local lease).
+    /// Status label and tone of a row: the license status for owned products, or one of three
+    /// distinct causes when an installed plugin is absent from the local lease:
+    /// <list type="number">
+    /// <item>Session expired (<paramref name="sessionExpired"/>): cannot assert ownership from a stale lease.</item>
+    /// <item>Non-authoritative lease (<paramref name="leaseSyncedInSession"/> is <c>false</c>):
+    /// entitlements have not synced in this Revit session yet, so the row shows
+    /// <see cref="PendingSyncRowText"/> instead of claiming the account lacks a license.</item>
+    /// <item>Authoritative lease (<paramref name="leaseSyncedInSession"/> is <c>true</c>):
+    /// "Sem licença nesta conta".</item>
+    /// </list>
     /// </summary>
     /// <param name="row">The row.</param>
     /// <param name="now">Current time.</param>
     /// <param name="sessionExpired">Whether the user session has expired.</param>
+    /// <param name="leaseSyncedInSession">Whether a master entitlements sync succeeded in this Revit session.</param>
     /// <returns>Label text and tone.</returns>
-    internal static (string Text, PluginTone Tone) RowStatus(PluginRow row, DateTimeOffset now, bool sessionExpired = false)
+    internal static (string Text, PluginTone Tone) RowStatus(
+        PluginRow row,
+        DateTimeOffset now,
+        bool sessionExpired = false,
+        bool leaseSyncedInSession = true)
     {
         if (row.Entitlement == null)
         {
-            return sessionExpired
-                ? ("Sessão expirada — entre para verificar", PluginTone.SessionExpired)
-                : ("Sem licença nesta conta", PluginTone.NotOwned);
+            if (sessionExpired)
+            {
+                return ("Sessão expirada — entre para verificar", PluginTone.SessionExpired);
+            }
+
+            if (!leaseSyncedInSession)
+            {
+                return (PendingSyncRowText, PluginTone.PendingSync);
+            }
+
+            return ("Sem licença nesta conta", PluginTone.NotOwned);
         }
 
         return PluginStatus(row.Entitlement, now);
     }
 
     /// <summary>
-    /// Sorts rows for display: blocked first, then expiring soon, then the rest, then plugins
-    /// installed without a license, keeping the input order inside each group (LINQ
-    /// <c>OrderBy</c> is stable). Null rows are dropped.
+    /// Sorts rows for display: blocked first, then expiring soon, then ok, then pending-sync
+    /// installed plugins, then confirmed not-owned plugins, keeping input order inside each group
+    /// (LINQ <c>OrderBy</c> is stable). Null rows are dropped.
     /// </summary>
     /// <param name="rows">Rows from <see cref="PluginInventory.Build"/>.</param>
     /// <param name="now">Current time.</param>
+    /// <param name="sessionExpired">Whether the user session has expired.</param>
+    /// <param name="leaseSyncedInSession">Whether a master entitlements sync succeeded in this Revit session.</param>
     /// <returns>Sorted copy, with no nulls.</returns>
-    internal static IReadOnlyList<PluginRow> PluginsAttentionFirst(IEnumerable<PluginRow> rows, DateTimeOffset now)
+    internal static IReadOnlyList<PluginRow> PluginsAttentionFirst(
+        IEnumerable<PluginRow> rows,
+        DateTimeOffset now,
+        bool sessionExpired = false,
+        bool leaseSyncedInSession = true)
     {
-        return rows.Where(r => r != null).OrderBy(r => (int)RowStatus(r, now).Tone).ToList();
+        return rows.Where(r => r != null)
+            .OrderBy(r => (int)RowStatus(r, now, sessionExpired, leaseSyncedInSession).Tone)
+            .ToList();
     }
 
     /// <summary>
     /// One-line summary above the list, e.g. "10 plugins · 9 liberados · 1 vence em breve ·
-    /// 1 bloqueado · 2 com atualização · 1 instalado sem licença". The counts before the
-    /// updates are about owned products; "liberados" includes expiring ones.
+    /// 1 bloqueado · 2 com atualização · 1 instalado sem licença". The counts before updates
+    /// cover owned products ("liberados" includes expiring ones); installed plugins absent from
+    /// a non-authoritative lease are counted as "aguardando sincronização" rather than "sem licença".
     /// </summary>
     /// <param name="rows">Rows shown in the list.</param>
     /// <param name="now">Current time.</param>
     /// <param name="updatesAvailable">Rows that offer "Atualizar".</param>
+    /// <param name="sessionExpired">Whether the user session has expired.</param>
+    /// <param name="leaseSyncedInSession">Whether a master entitlements sync succeeded in this Revit session.</param>
     /// <returns>The summary text.</returns>
-    internal static string PluginsSummary(IReadOnlyCollection<PluginRow> rows, DateTimeOffset now, int updatesAvailable = 0)
+    internal static string PluginsSummary(
+        IReadOnlyCollection<PluginRow> rows,
+        DateTimeOffset now,
+        int updatesAvailable = 0,
+        bool sessionExpired = false,
+        bool leaseSyncedInSession = true)
     {
-        var tones = rows.Where(r => r != null).Select(r => RowStatus(r, now).Tone).ToList();
+        var tones = rows.Where(r => r != null)
+            .Select(r => RowStatus(r, now, sessionExpired, leaseSyncedInSession).Tone)
+            .ToList();
         int notOwned = tones.Count(t => t == PluginTone.NotOwned);
-        int total = tones.Count - notOwned;
+        int pendingSync = tones.Count(t => t == PluginTone.PendingSync);
+        int sessionExpiredRows = tones.Count(t => t == PluginTone.SessionExpired);
+        int total = tones.Count - notOwned - pendingSync - sessionExpiredRows;
         int expiring = tones.Count(t => t == PluginTone.Expiring);
         int blocked = tones.Count(t => t == PluginTone.Problem);
         int usable = total - blocked;
@@ -267,6 +316,7 @@ internal static class UiState
         }
 
         if (updatesAvailable > 0) parts.Add($"{updatesAvailable} com atualização");
+        if (pendingSync > 0) parts.Add(pendingSync == 1 ? "1 aguardando sincronização" : $"{pendingSync} aguardando sincronização");
         if (notOwned > 0) parts.Add(notOwned == 1 ? "1 instalado sem licença" : $"{notOwned} instalados sem licença");
         return string.Join(" · ", parts);
     }
@@ -295,19 +345,22 @@ internal static class UiState
     }
 
     /// <summary>
-    /// Maps the local lease (and session expiration state) to the license status text and its tone.
+    /// Maps the local lease (and session / sync state) to the license status text and its tone.
     /// Branch order: expired session → no token → unreadable → missing/out-of-range <c>exp</c> (M5) →
-    /// expired lease → all good. Never prints 01/01/1970, never throws, and never displays
-    /// "Tudo certo" when the user session has expired.
+    /// expired lease → non-authoritative (not synced in this session) → all good.
+    /// Never prints 01/01/1970, never throws, and never displays "Tudo certo" when the user session
+    /// has expired or when entitlements have not yet been synced in the current Revit session.
     /// </summary>
     /// <param name="leaseJwt">Master lease token loaded from disk (or null/empty).</param>
     /// <param name="payload">Decoded payload; null when the token could not be read.</param>
     /// <param name="sessionExpired">Whether the user session has expired or was rejected.</param>
+    /// <param name="leaseSyncedInSession">Whether a master entitlements sync succeeded in this Revit session.</param>
     /// <returns>Displayed text and color tone.</returns>
     internal static (string Text, LicenseStatusTone Tone) LicenseStatus(
         string? leaseJwt,
         MasterLeasePayload? payload,
-        bool sessionExpired = false)
+        bool sessionExpired = false,
+        bool leaseSyncedInSession = true)
     {
         if (sessionExpired)
         {
@@ -316,7 +369,9 @@ internal static class UiState
 
         if (string.IsNullOrWhiteSpace(leaseJwt))
         {
-            return ("Nenhuma licença encontrada neste computador ainda.", LicenseStatusTone.Neutral);
+            return leaseSyncedInSession
+                ? ("Nenhuma licença encontrada neste computador ainda.", LicenseStatusTone.Neutral)
+                : (PendingSyncNoLeaseStatusText, LicenseStatusTone.Warning);
         }
 
         if (payload == null)
@@ -333,6 +388,12 @@ internal static class UiState
         if (payload.IsExpired)
         {
             return ($"Licenças desatualizadas desde {exp:dd/MM/yyyy}. Conecte-se à internet e clique em Atualizar licenças.",
+                    LicenseStatusTone.Warning);
+        }
+
+        if (!leaseSyncedInSession)
+        {
+            return ($"Licenças salvas válidas até {exp:dd/MM/yyyy}. Clique em Atualizar licenças para sincronizar esta sessão.",
                     LicenseStatusTone.Warning);
         }
 
