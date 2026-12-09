@@ -13,6 +13,7 @@ using Autodesk.Revit.UI;
 using Autodesk.Windows;
 using NodeAec.Connector.Client;
 using NodeAec.Connector.Commands;
+using NodeAec.Connector.Plugins;
 using NodeAec.Connector.Storage;
 using NodeAec.Connector.UI;
 
@@ -144,7 +145,39 @@ public class App : IExternalApplication
         var heartbeatTimer = new Timer(_ => RunBackgroundSync(coordinator), null, TimeSpan.Zero, HeartbeatPeriod);
         Interlocked.Exchange(ref _heartbeatTimer, heartbeatTimer)?.Dispose();
 
+        // 9. Retries the uninstalls postponed by a previous session (bundles Revit kept locked):
+        //    this is a new process, so their files are usually free now. Off the UI thread,
+        //    before any window opens; local folders only — no network, no lease/session storage.
+        ReplayPendingUninstalls();
+
         return Result.Succeeded;
+    }
+
+    /// <summary>
+    /// Fires one background replay of <c>pending-uninstalls.json</c> (fire-and-forget). The
+    /// folders were postponed by a previous session because Revit held their files; a bundle
+    /// still locked here stays in the file and is retried on the next start. Any exception
+    /// becomes a WARN with the error type (never the raw message).
+    /// </summary>
+    private static void ReplayPendingUninstalls()
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                PluginUninstaller.ReplayPending(
+                    InstalledBundleScanner.DefaultRoots(),
+                    PendingUninstallStore.DefaultFilePath());
+            }
+            catch (Exception ex)
+            {
+                // ReplayPending is noexcept; this guard keeps a future change from escaping
+                // into Revit's thread pool, where an unhandled exception ends the host process.
+                Diagnostics.ConnectorLog.Write(
+                    "WARN",
+                    $"Reprocessamento de desinstalações pendentes interrompido: {ex.GetType().Name}.");
+            }
+        });
     }
 
     /// <summary>Lease heartbeat cadence (4 firings/day — negligible traffic).</summary>

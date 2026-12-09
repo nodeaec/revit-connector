@@ -89,6 +89,9 @@ public class ConnectorWindow : Window
     /// <summary>Plugins whose installer was started; their button stays hidden.</summary>
     private readonly HashSet<string> _installsStarted = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Slugs whose bundles are recorded for removal on the next Revit start.</summary>
+    private readonly HashSet<string> _pendingUninstalls = new(StringComparer.OrdinalIgnoreCase);
+
     private readonly Dictionary<string, TextBlock> _rowDetailBlocks = new(StringComparer.OrdinalIgnoreCase);
     private bool _installBusy;
     private bool _fetchingReleases;
@@ -848,6 +851,18 @@ public class ConnectorWindow : Window
             action = PluginAction.None;
         }
 
+        // A bundle already recorded for removal on the next start is not installed anymore:
+        // no action is offered and no second removal is scheduled.
+        bool isPendingUninstall = _pendingUninstalls.Contains(item.Slug);
+        if (isPendingUninstall)
+        {
+            action = PluginAction.None;
+        }
+
+        bool canUninstall = PluginInventory.CanUninstall(item) &&
+                            !_installsStarted.Contains(item.Slug) &&
+                            !isPendingUninstall;
+
         var row = new Grid { MinHeight = PluginRowHeight, Margin = new Thickness(0, 6, 0, 6) };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -898,35 +913,66 @@ public class ConnectorWindow : Window
         row.Children.Add(btnProduct);
 
         // Second line: install state, or the progress of an install started from this row.
+        // A pending uninstall always explains the remaining step, even if a stale install
+        // status survived in this window.
         bool hasStatus = _installStatus.TryGetValue(item.Slug, out var status);
+        string detailText = isPendingUninstall
+            ? PluginUninstaller.PendingRestartMessage
+            : hasStatus ? status.Text : detail;
+        Color detailColor = isPendingUninstall || (hasStatus && status.IsError)
+            ? UiTheme.Warning
+            : hasStatus ? UiTheme.Primary : UiTheme.TextSecondary;
         var detailBlock = new TextBlock
         {
-            Text = hasStatus ? status.Text : detail,
+            Text = detailText,
             FontSize = 11,
-            Foreground = UiTheme.Brush(hasStatus ? (status.IsError ? UiTheme.Warning : UiTheme.Primary) : UiTheme.TextSecondary),
+            Foreground = UiTheme.Brush(detailColor),
             Margin = new Thickness(0, 2, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             TextWrapping = TextWrapping.Wrap,
-            Visibility = hasStatus || detail.Length > 0 ? Visibility.Visible : Visibility.Collapsed
+            Visibility = detailText.Length > 0 ? Visibility.Visible : Visibility.Collapsed
         };
         Grid.SetRow(detailBlock, 1);
         Grid.SetColumn(detailBlock, 0);
         row.Children.Add(detailBlock);
         _rowDetailBlocks[item.Slug] = detailBlock;
 
-        if (action != PluginAction.None)
+        if (action != PluginAction.None || canUninstall)
         {
-            var btnAction = CreateSecondaryButton(action == PluginAction.Update ? "Atualizar" : "Instalar");
-            btnAction.FontSize = 11;
-            btnAction.Padding = new Thickness(10, 3, 10, 3);
-            btnAction.Margin = new Thickness(10, 4, 4, 0);
-            btnAction.HorizontalAlignment = HorizontalAlignment.Right;
-            btnAction.IsEnabled = !_installBusy;
-            btnAction.Click += async (s, e) => await WindowHandlerGuard.RunAsync(() => HandleInstallPluginAsync(item, action), ReportHandlerError);
-            Grid.SetRow(btnAction, 1);
-            Grid.SetColumn(btnAction, 1);
-            Grid.SetColumnSpan(btnAction, 2);
-            row.Children.Add(btnAction);
+            var buttons = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(10, 4, 4, 0)
+            };
+            Grid.SetRow(buttons, 1);
+            Grid.SetColumn(buttons, 1);
+            Grid.SetColumnSpan(buttons, 2);
+
+            if (action != PluginAction.None)
+            {
+                var btnAction = CreateSecondaryButton(action == PluginAction.Update ? "Atualizar" : "Instalar");
+                btnAction.FontSize = 11;
+                btnAction.Padding = new Thickness(10, 3, 10, 3);
+                btnAction.Margin = new Thickness(0);
+                btnAction.IsEnabled = !_installBusy;
+                btnAction.Click += async (s, e) => await WindowHandlerGuard.RunAsync(() => HandleInstallPluginAsync(item, action), ReportHandlerError);
+                buttons.Children.Add(btnAction);
+            }
+
+            if (canUninstall)
+            {
+                var btnUninstall = CreateSecondaryButton("Desinstalar");
+                btnUninstall.Foreground = UiTheme.Brush(UiTheme.Danger);
+                btnUninstall.FontSize = 11;
+                btnUninstall.Padding = new Thickness(10, 3, 10, 3);
+                btnUninstall.Margin = action != PluginAction.None ? new Thickness(6, 0, 0, 0) : new Thickness(0);
+                btnUninstall.IsEnabled = !_installBusy;
+                btnUninstall.Click += async (s, e) => await WindowHandlerGuard.RunAsync(() => HandleUninstallPluginAsync(item), ReportHandlerError);
+                buttons.Children.Add(btnUninstall);
+            }
+
+            row.Children.Add(buttons);
         }
 
         return new Border
@@ -946,12 +992,38 @@ public class ConnectorWindow : Window
         !_pluginReleases.ContainsKey(row.Slug);
 
     /// <summary>
-    /// Reads the installed bundles (off the UI thread), redraws the list with each plugin's
-    /// install state, then asks the platform for the latest release of the owned ones.
+    /// Reads the installed bundles and the pending uninstalls (off the UI thread), redraws the
+    /// list with each plugin's install state, then asks the platform for the latest release of
+    /// the owned ones.
     /// </summary>
     private async Task RefreshPluginInventoryAsync()
     {
-        _installed = await Task.Run(() => InstalledBundleScanner.Scan()).ConfigureAwait(true);
+        var (bundles, pendingSlugs) = await Task.Run(() =>
+        {
+            string pendingFilePath = PendingUninstallStore.DefaultFilePath();
+            return (
+                Bundles: InstalledBundleScanner.Scan(),
+                PendingSlugs: PendingUninstallStore.Load(pendingFilePath)
+                    .Select(entry => entry.Slug)
+                    .Where(slug => !string.IsNullOrWhiteSpace(slug))
+                    .ToList());
+        }).ConfigureAwait(true);
+
+        _installed = bundles;
+
+        // The file is the source of truth: an entry replayed on this start is already gone,
+        // so a slug no longer listed here must lose its "pending" state.
+        _pendingUninstalls.Clear();
+        foreach (string slug in pendingSlugs)
+        {
+            _pendingUninstalls.Add(slug);
+            if (!_installStatus.ContainsKey(slug))
+            {
+                // Uninstalled from another machine/session: explain the remaining step.
+                _installStatus[slug] = (PluginUninstaller.PendingRestartMessage, true);
+            }
+        }
+
         RenderPluginList();
         await FetchPluginReleasesAsync().ConfigureAwait(true);
     }
@@ -1067,6 +1139,91 @@ public class ConnectorWindow : Window
             if (started)
             {
                 _installsStarted.Add(row.Slug);
+            }
+        }
+        finally
+        {
+            SetInstallBusy(false);
+        }
+    }
+
+    /// <summary>
+    /// Uninstalls one plugin from its row ("Desinstalar"): asks for confirmation, removes the
+    /// managed bundles off the UI thread and reports the outcome. A bundle locked by the running
+    /// Revit is recorded for removal on the next start and the row explains the remaining step.
+    /// Only the plugin folder is touched — the account's license and local storage stay intact.
+    /// </summary>
+    /// <param name="row">The row whose plugin is uninstalled.</param>
+    private async Task HandleUninstallPluginAsync(PluginRow row)
+    {
+        void Report(string text, bool isError)
+        {
+            _installStatus[row.Slug] = (text, isError);
+            if (_rowDetailBlocks.TryGetValue(row.Slug, out var block))
+            {
+                block.Text = text;
+                block.Foreground = UiTheme.Brush(isError ? UiTheme.Warning : UiTheme.Primary);
+                block.Visibility = Visibility.Visible;
+            }
+        }
+
+        if (_installBusy)
+        {
+            Report("Aguarde a instalação em andamento terminar.", true);
+            return;
+        }
+
+        if (!PluginInventory.CanUninstall(row))
+        {
+            return;
+        }
+
+        string version = string.IsNullOrWhiteSpace(row.Installed?.Version) ? "desconhecida" : row.Installed!.Version!;
+        var confirm = MessageBox.Show(
+            this,
+            $"Deseja desinstalar {row.Name} (versão {version}) deste computador?\n\n" +
+            "A licença da sua conta permanece intacta — você pode reinstalar quando quiser.",
+            "Desinstalar plugin",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        SetInstallBusy(true);
+        try
+        {
+            Report("Desinstalando...", false);
+
+            var result = await Task.Run(() => PluginUninstaller.Uninstall(
+                row.Slug,
+                InstalledBundleScanner.DefaultRoots(),
+                PendingUninstallStore.DefaultFilePath())).ConfigureAwait(true);
+
+            switch (result.Outcome)
+            {
+                case UninstallOutcome.Removed:
+                    _installStatus.Remove(row.Slug);
+                    _pendingUninstalls.Remove(row.Slug);
+                    SetFeedback($"{row.Name} desinstalado deste computador.", UiTheme.Good);
+                    await RefreshPluginInventoryAsync().ConfigureAwait(true);
+                    break;
+
+                case UninstallOutcome.PendingRestart:
+                    _pendingUninstalls.Add(row.Slug);
+                    Report(result.Message, true);
+                    RenderPluginRows();
+                    break;
+
+                case UninstallOutcome.NotFound:
+                    _installStatus.Remove(row.Slug);
+                    await RefreshPluginInventoryAsync().ConfigureAwait(true);
+                    break;
+
+                default:
+                    Report(result.Message, true);
+                    break;
             }
         }
         finally
