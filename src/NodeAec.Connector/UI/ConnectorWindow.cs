@@ -1169,7 +1169,7 @@ public class ConnectorWindow : Window
 
         if (_installBusy)
         {
-            Report("Aguarde a instalação em andamento terminar.", true);
+            Report("Aguarde a operação em andamento terminar.", true);
             return;
         }
 

@@ -427,7 +427,7 @@ internal static class PluginUninstaller
             }
         }
 
-        if (foundCount == 0)
+        if (foundCount == 0 && !failed)
         {
             return new UninstallResult(
                 UninstallOutcome.NotFound,

@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using NodeAec.Connector.Config;
 using NodeAec.Connector.Plugins;
-using NodeAec.Connector.Storage;
 using Xunit;
 
 namespace NodeAec.Connector.Tests;
@@ -29,7 +28,6 @@ public class PluginUninstallerTests : IDisposable
 
     public void Dispose()
     {
-        LeaseStorage.SetCustomBasePath(null);
         try { if (Directory.Exists(_root)) Directory.Delete(_root, true); } catch { }
     }
 
@@ -367,17 +365,14 @@ public class PluginUninstallerTests : IDisposable
     [Fact]
     public void Uninstall_DoesNotTouchMasterLeaseFile()
     {
-        string baseDirectory = Path.Combine(_root, "base");
-        Directory.CreateDirectory(baseDirectory);
-        LeaseStorage.SetCustomBasePath(baseDirectory);
-        string leasePath = LeaseStorage.GetLeaseFilePath();
+        string leasePath = Path.Combine(_root, "entitlements.lease");
         File.WriteAllText(leasePath, "signed-master-lease");
         DateTime leaseTimestamp = File.GetLastWriteTimeUtc(leasePath);
 
         string machine = NewRoot("machine");
         string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
 
-        var result = PluginUninstaller.Uninstall(SampleSlug, new[] { machine }, PendingUninstallStore.DefaultFilePath());
+        var result = PluginUninstaller.Uninstall(SampleSlug, new[] { machine }, _pendingFile);
 
         Assert.Equal(UninstallOutcome.Removed, result.Outcome);
         Assert.False(Directory.Exists(bundle));
