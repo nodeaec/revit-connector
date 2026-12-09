@@ -201,6 +201,104 @@ public class PluginInventoryTests : IDisposable
         Assert.Equal(1, PluginInventory.UpdatesAvailable(rows, latest));
     }
 
+    // ---------- CanUninstall ----------
+
+    [Fact]
+    public void CanUninstall_OwnedInstalledUpToDate_ReturnsTrue()
+    {
+        var row = PluginInventory.Build(new[] { Owned("a") }, new[] { Bundle("a", "1.0.0") }, ConnectorConfig.ProductSlug)[0];
+
+        Assert.Equal(("Instalado: 1.0.0", PluginAction.None), PluginInventory.Describe(row, Release("a", "1.0.0")));
+        Assert.True(PluginInventory.CanUninstall(row));
+    }
+
+    [Fact]
+    public void CanUninstall_OwnedInstalledWithUpdateAvailable_ReturnsTrue()
+    {
+        var row = PluginInventory.Build(new[] { Owned("a") }, new[] { Bundle("a", "1.0.0") }, ConnectorConfig.ProductSlug)[0];
+
+        Assert.Equal(("Instalado: 1.0.0 · Nova versão 1.1.0", PluginAction.Update), PluginInventory.Describe(row, Release("a", "1.1.0")));
+        Assert.True(PluginInventory.CanUninstall(row));
+    }
+
+    [Fact]
+    public void CanUninstall_InstalledOnlyNotLicensed_ReturnsTrue()
+    {
+        var row = PluginInventory.Build(Array.Empty<EntitlementItem>(), new[] { Bundle("a", "1.0.0") }, ConnectorConfig.ProductSlug)[0];
+
+        Assert.False(row.IsOwned);
+        Assert.True(PluginInventory.CanUninstall(row));
+    }
+
+    [Fact]
+    public void CanUninstall_NotInstalled_ReturnsFalse()
+    {
+        var row = PluginInventory.Build(new[] { Owned("a") }, Array.Empty<InstalledBundle>(), ConnectorConfig.ProductSlug)[0];
+
+        Assert.Equal(InstallState.NotInstalled, row.State);
+        Assert.False(PluginInventory.CanUninstall(row));
+    }
+
+    [Fact]
+    public void CanUninstall_NotScanned_ReturnsFalse()
+    {
+        var row = PluginInventory.Build(new[] { Owned("a") }, installed: null, ConnectorConfig.ProductSlug)[0];
+
+        Assert.Equal(InstallState.NotScanned, row.State);
+        Assert.False(PluginInventory.CanUninstall(row));
+    }
+
+    [Fact]
+    public void CanUninstall_Unknown_ReturnsFalse()
+    {
+        var row = PluginInventory.Build(
+            new[] { Owned("a", "Exemplo") },
+            new[] { Bundle(null, "0.2.0", "Exemplo") },
+            ConnectorConfig.ProductSlug)[0];
+
+        Assert.Equal(InstallState.Unknown, row.State);
+        Assert.False(PluginInventory.CanUninstall(row));
+    }
+
+    [Fact]
+    public void CanUninstall_NullInstalledBundle_ReturnsFalse()
+    {
+        var row = new PluginRow { Slug = "a", State = InstallState.Installed, Installed = null };
+
+        Assert.False(PluginInventory.CanUninstall(row));
+    }
+
+    [Fact]
+    public void CanUninstall_NullRow_ReturnsFalse()
+    {
+        Assert.False(PluginInventory.CanUninstall(null!));
+    }
+
+    [Fact]
+    public void CanUninstall_InvalidSlug_ReturnsFalse()
+    {
+        var row = new PluginRow
+        {
+            Slug = "../evil",
+            State = InstallState.Installed,
+            Installed = Bundle("../evil", "1.0.0"),
+        };
+
+        Assert.False(PluginInventory.CanUninstall(row));
+    }
+
+    [Fact]
+    public void CanUninstall_ConnectorSlug_ReturnsFalse()
+    {
+        var row = PluginInventory.Build(
+            new[] { Owned(ConnectorConfig.ProductSlug) },
+            new[] { Bundle(ConnectorConfig.ProductSlug, ConnectorConfig.Version) },
+            ConnectorConfig.ProductSlug)[0];
+
+        Assert.Equal(InstallState.Installed, row.State);
+        Assert.False(PluginInventory.CanUninstall(row));
+    }
+
     // ---------- Scan (temporary folders) ----------
 
     private void WriteBundle(string root, string folder, string? productJson, string? packageXml)
