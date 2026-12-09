@@ -221,13 +221,16 @@ if the previous one fails, and each failure has its own `GateReason`:
 ## 10. Error codes → displayed message
 
 The API answers `{ "error": true, "status": ..., "type": ..., "code": ..., "message": ... }`.
-The Connector **decides on the `code` field**, with this precedence: mapped code → server
-`message` → raw code → HTTP status. It never throws (a non-JSON body falls back to the status).
+The Connector **decides on the `code` field**, with this precedence: mapped code → HTTP `401`
+session-expired fallback → server `message` → raw code → HTTP status. It never throws (a non-JSON
+body falls back to the status). Any unmapped HTTP `401` or session-auth code clears `session.json`
+(preserving `entitlements.lease` for offline seats) and persists an expired-session marker until
+the user signs in again or signs out.
 
 | `code` | Message shown by the Connector |
 |---|---|
 | `BAD_REQUEST` | Os dados enviados foram recusados. Revise e tente novamente. |
-| `UNAUTHORIZED` | Sua sessão expirou. Entre com sua conta novamente. |
+| `UNAUTHORIZED` / `INVALID_TOKEN` / `TOKEN_EXPIRED` / `SESSION_EXPIRED` (or any unmapped HTTP `401`) | Sua sessão expirou. Entre com sua conta novamente. |
 | `FORBIDDEN` | Você não tem permissão para esta ação. |
 | `NOT_FOUND` | Serviço não encontrado. Verifique a conexão com a plataforma Node.aec. |
 | `RATE_LIMITED` / `LICENSE_RATE_LIMITED` | Muitas tentativas em pouco tempo. Aguarde alguns minutos e tente novamente. |

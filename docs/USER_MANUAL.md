@@ -126,10 +126,11 @@ The **Node.aec Connector** window is the only Connector window. From top to bott
 
 1. **New version** banner, only when one is published (see [section 11](#11-updating-the-connector)).
 2. **Your account**: signed in, your initials, name and email, and the **Sair da conta** link;
-   signed out, *"Entre com sua conta Node.aec"* and the **Entrar com minha conta** button.
+   signed out, *"Entre com sua conta Node.aec"* and the **Entrar com minha conta** button;
+   when your sign-in session has expired, *"Sua sessão expirou"* and the **Entrar com minha conta** button.
 3. **License status strip**: one line that says whether this computer is covered, in green
    when all is well and in amber when something needs you, with the **Atualizar licenças**
-   button (hidden while signed out with no licenses saved here).
+   button (hidden while signed out with no licenses saved here, or when the session has expired).
 4. **Meus plugins**: the plugins your account unlocked, with **Ver catálogo ↗** (see
    [section 10](#10-the-meus-plugins-section)).
 5. **"Tenho uma chave de ativação"**, collapsed (see [section 8](#8-manual-key-activation-naec-keys)).
@@ -142,6 +143,7 @@ The **Node.aec Connector** window is the only Connector window. From top to bott
 | Message | Meaning |
 |---|---|
 | *"Tudo certo — licenças atualizadas até DD/MM/AAAA."* ✅ | All good; you are covered until that date. |
+| *"Sua sessão expirou. Entre com sua conta novamente para atualizar suas licenças."* ⚠️ | Your sign-in session expired. Sign in again to refresh licenses (any valid local offline lease continues working until it expires). |
 | *"Nenhuma licença encontrada neste computador ainda."* | You have not activated or synced anything here yet. |
 | *"Licenças desatualizadas desde DD/MM/AAAA. Conecte-se à internet e clique em Atualizar licenças."* ⚠️ | The offline term has lapsed; you need to sync. |
 | *"Não conseguimos ler as licenças salvas. Clique em Atualizar licenças."* ⚠️ | Local file unreadable. |
@@ -286,6 +288,7 @@ activated (for example, it belonged to another account or its trial ended).
 | State | What the list shows |
 |---|---|
 | Not signed in | *"Entre com sua conta para ver seus plugins aqui."* |
+| Session expired | *"Sua sessão expirou. Entre com sua conta novamente para ver e atualizar seus plugins."* |
 | Signed in, no plugins | *"Nenhum plugin vinculado à sua conta ainda."* Use **Ver catálogo ↗** to find one. |
 | Filter matches nothing | *"Nenhum plugin com esse nome."* |
 
