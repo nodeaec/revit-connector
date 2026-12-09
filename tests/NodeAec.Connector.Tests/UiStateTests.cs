@@ -293,4 +293,55 @@ public class UiStateTests
     {
         Assert.Empty(UiState.PluginsToShow(null));
     }
+
+    // ---------- Sessão expirada ----------
+
+    [Fact]
+    public void Account_SessionExpired_ShowsExpiredTitleAndLoginCta()
+    {
+        var (title, hint, showLogin, showLogout) = UiState.Account("Maria", "maria@escritorio.com.br", sessionExpired: true);
+
+        Assert.Equal("Sua sessão expirou", title);
+        Assert.Contains("maria@escritorio.com.br", hint);
+        Assert.True(showLogin);
+        Assert.False(showLogout);
+    }
+
+    [Fact]
+    public void Account_SessionExpiredWithoutEmail_ShowsGenericReauthHint()
+    {
+        var (title, hint, showLogin, showLogout) = UiState.Account(null, null, sessionExpired: true);
+
+        Assert.Equal("Sua sessão expirou", title);
+        Assert.Contains("Node.aec", hint);
+        Assert.True(showLogin);
+        Assert.False(showLogout);
+    }
+
+    [Fact]
+    public void LicenseStatus_SessionExpired_ShowsWarningEvenWithValidLocalLease()
+    {
+        var validPayload = new MasterLeasePayload { Exp = DateTimeOffset.UtcNow.AddDays(30).ToUnixTimeSeconds() };
+
+        var (text, tone) = UiState.LicenseStatus("valid-local-lease", validPayload, sessionExpired: true);
+
+        Assert.Equal(UiState.SessionExpiredStatusText, text);
+        Assert.Equal(LicenseStatusTone.Warning, tone);
+        Assert.DoesNotContain("Tudo certo", text);
+    }
+
+    [Fact]
+    public void PluginsBranch_SessionExpired_HidesStaleRowsEvenWithEntitlements()
+    {
+        Assert.Equal(PluginsView.SessionExpired, UiState.PluginsBranch(NodeAec.Connector.Auth.SessionState.Expired, entitlementCount: 3));
+    }
+
+    [Fact]
+    public void RowStatus_InstalledWithoutLicense_WhenSessionExpired_DoesNotLabelNotOwned()
+    {
+        var (text, tone) = UiState.RowStatus(InstalledOnly("novo-plugin"), Now, sessionExpired: true);
+
+        Assert.Equal(PluginTone.SessionExpired, tone);
+        Assert.DoesNotContain("Sem licença nesta conta", text);
+    }
 }

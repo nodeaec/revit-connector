@@ -73,7 +73,9 @@ public class ConnectorWindow : Window
 
     private IReadOnlyList<EntitlementItem> _owned = Array.Empty<EntitlementItem>();
     private IReadOnlyList<PluginRow> _rows = Array.Empty<PluginRow>();
-    private bool _isLoggedIn;
+    private SessionState _sessionState = SessionState.LoggedOut;
+    private bool _sessionExpired;
+    private bool IsLoggedIn => _sessionState == SessionState.Active;
 
     /// <summary>Bundles installed on this computer; <c>null</c> until the scan on open finishes.</summary>
     private IReadOnlyList<InstalledBundle>? _installed;
@@ -645,7 +647,18 @@ public class ConnectorWindow : Window
     {
         // 1. Account row
         var session = LeaseStorage.LoadSession();
-        var account = UiState.Account(session?.Name, session?.Email);
+        SessionState storedState = LoginRequirement.Evaluate(session);
+        if (storedState == SessionState.Active)
+        {
+            _sessionExpired = false;
+        }
+
+        SessionState effectiveState = storedState == SessionState.Active
+            ? SessionState.Active
+            : (storedState == SessionState.Expired || _sessionExpired ? SessionState.Expired : SessionState.LoggedOut);
+        bool isSessionExpired = effectiveState == SessionState.Expired;
+
+        var account = UiState.Account(session?.Name, session?.Email, isSessionExpired);
         _accountSignedIn.Visibility = account.ShowLogout ? Visibility.Visible : Visibility.Collapsed;
         _accountSignedOut.Visibility = account.ShowLogin ? Visibility.Visible : Visibility.Collapsed;
         if (account.ShowLogout)
@@ -664,14 +677,16 @@ public class ConnectorWindow : Window
         // 2. Status strip & plugins
         string? jwtToken = LeaseStorage.LoadMasterLease();
         var payload = string.IsNullOrWhiteSpace(jwtToken) ? null : LeaseStorage.ParseJwtPayload(jwtToken);
-        var (statusText, tone) = UiState.LicenseStatus(jwtToken, payload);
+        var (statusText, tone) = UiState.LicenseStatus(jwtToken, payload, isSessionExpired);
         RenderStatusStrip(statusText, tone);
 
-        bool isLoggedIn = session.HasValue && !string.IsNullOrWhiteSpace(session.Value.Token);
-        // Signed out with no local licenses there is nothing to refresh: sign-in comes first.
-        _btnSync.Visibility = isLoggedIn || !string.IsNullOrWhiteSpace(jwtToken) ? Visibility.Visible : Visibility.Collapsed;
+        bool isLoggedIn = effectiveState == SessionState.Active;
+        // Signed out with no local licenses — or when the session has expired — sign-in comes first.
+        _btnSync.Visibility = isLoggedIn || (!isSessionExpired && !string.IsNullOrWhiteSpace(jwtToken))
+            ? Visibility.Visible
+            : Visibility.Collapsed;
 
-        RenderPlugins(isLoggedIn, payload?.Entitlements);
+        RenderPlugins(effectiveState, payload?.Entitlements);
     }
 
     private void RenderStatusStrip(string text, LicenseStatusTone tone)
@@ -689,14 +704,14 @@ public class ConnectorWindow : Window
         _txtLicenseStatus.Foreground = UiTheme.Brush(ink);
     }
 
-    private void RenderPlugins(bool isLoggedIn, IReadOnlyList<EntitlementItem>? entitlements)
+    private void RenderPlugins(SessionState sessionState, IReadOnlyList<EntitlementItem>? entitlements)
     {
-        _isLoggedIn = isLoggedIn;
+        _sessionState = sessionState;
         _owned = UiState.PluginsToShow(entitlements);
         RenderPluginList();
 
         // New products after a sign-in or sync have no known release yet.
-        if (_isLoggedIn && _installed != null && _rows.Any(NeedsReleaseCheck))
+        if (IsLoggedIn && _installed != null && _rows.Any(NeedsReleaseCheck))
         {
             _ = WindowHandlerGuard.RunAsync(FetchPluginReleasesAsync, ReportHandlerError);
         }
@@ -706,17 +721,24 @@ public class ConnectorWindow : Window
     private void RenderPluginList()
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        var rows = _isLoggedIn
+        var rows = IsLoggedIn
             ? PluginInventory.Build(_owned, _installed, ConnectorConfig.ProductSlug)
             : Array.Empty<PluginRow>();
 
-        switch (UiState.PluginsBranch(_isLoggedIn, rows.Count))
+        switch (UiState.PluginsBranch(_sessionState, rows.Count))
         {
             case PluginsView.LoggedOut:
                 _rows = Array.Empty<PluginRow>();
                 _txtPluginsSummary.Visibility = Visibility.Collapsed;
                 _pluginFilter.Visibility = Visibility.Collapsed;
                 ShowPluginsMessage(UiState.LoggedOutPluginsText);
+                return;
+
+            case PluginsView.SessionExpired:
+                _rows = Array.Empty<PluginRow>();
+                _txtPluginsSummary.Visibility = Visibility.Collapsed;
+                _pluginFilter.Visibility = Visibility.Collapsed;
+                ShowPluginsMessage(UiState.SessionExpiredPluginsText);
                 return;
 
             case PluginsView.Empty:
@@ -784,6 +806,7 @@ public class ConnectorWindow : Window
         {
             PluginTone.Ok => (UiTheme.GoodSoft, UiTheme.Good),
             PluginTone.Expiring => (UiTheme.WarningSoft, UiTheme.Warning),
+            PluginTone.SessionExpired => (UiTheme.WarningSoft, UiTheme.Warning),
             PluginTone.NotOwned => (UiTheme.SoftBackground, UiTheme.TextSecondary),
             _ => (UiTheme.DangerSoft, UiTheme.Danger),
         };
@@ -908,7 +931,7 @@ public class ConnectorWindow : Window
     /// </summary>
     private async Task FetchPluginReleasesAsync()
     {
-        if (_fetchingReleases || !_isLoggedIn)
+        if (_fetchingReleases || !IsLoggedIn)
         {
             return;
         }
@@ -975,7 +998,14 @@ public class ConnectorWindow : Window
             }
         }
 
-        string? token = SessionToken();
+        var (token, expired) = TryGetActiveSessionToken();
+        if (expired)
+        {
+            TransitionToSessionExpired();
+            Report(ConnectorApiClient.SessionExpiredMessage, true);
+            return;
+        }
+
         if (token == null)
         {
             Report("Entre com sua conta para baixar o plugin.", true);
@@ -997,6 +1027,7 @@ public class ConnectorWindow : Window
                 UpdatePackageVerifier.GetTargetFilePath(row.Slug, release.Version),
                 token,
                 Report,
+                TransitionToSessionExpired,
                 "Baixando",
                 install
                     ? "Salve seu trabalho e feche o Revit para concluir a instalação. O plugin será instalado em todas as versões do Revit deste computador."
@@ -1022,10 +1053,31 @@ public class ConnectorWindow : Window
         RenderPluginRows();
     }
 
-    private static string? SessionToken()
+    /// <summary>
+    /// Reads the saved session token when active, or reports whether the local session has expired.
+    /// </summary>
+    private static (string? Token, bool IsExpired) TryGetActiveSessionToken()
     {
         var session = LeaseStorage.LoadSession();
-        return session.HasValue && !string.IsNullOrWhiteSpace(session.Value.Token) ? session.Value.Token : null;
+        SessionState state = LoginRequirement.Evaluate(session);
+        return state switch
+        {
+            SessionState.Active => (session!.Value.Token, false),
+            SessionState.Expired => (null, true),
+            _ => (null, false),
+        };
+    }
+
+    /// <summary>
+    /// Clears the local session, marks the window as session-expired, shows friendly feedback,
+    /// and redraws the window so the login CTA and warning strip appear immediately.
+    /// </summary>
+    private void TransitionToSessionExpired()
+    {
+        LeaseStorage.ClearSession();
+        _sessionExpired = true;
+        SetFeedback(ConnectorApiClient.SessionExpiredMessage, UiTheme.Accent);
+        RefreshUiFromStorage();
     }
 
     /// <summary>
@@ -1041,6 +1093,7 @@ public class ConnectorWindow : Window
         string targetPath,
         string token,
         Action<string, bool> report,
+        Action onSessionExpired,
         string downloadingLabel,
         string startedText,
         string retryLabel)
@@ -1049,13 +1102,20 @@ public class ConnectorWindow : Window
         {
             report("Solicitando link seguro de download...", false);
             var client = new ConnectorApiClient();
-            string? downloadUrl = await client.GetDownloadUrlAsync(
+            var urlResult = await client.RequestDownloadUrlAsync(
                 release.Slug,
                 release.File.VersionPublicId,
                 release.File.FilePublicId,
                 token).ConfigureAwait(true);
 
-            if (string.IsNullOrWhiteSpace(downloadUrl))
+            if (urlResult.IsSessionExpired)
+            {
+                onSessionExpired();
+                report(urlResult.ErrorMessage ?? ConnectorApiClient.SessionExpiredMessage, true);
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(urlResult.Url))
             {
                 report("Não foi possível obter o link de download. Tente novamente mais tarde.", true);
                 return false;
@@ -1064,7 +1124,7 @@ public class ConnectorWindow : Window
             report($"{downloadingLabel}... 0%", false);
             var progress = new Progress<double>(pct => report($"{downloadingLabel}... {(int)Math.Round(pct * 100)}%", false));
 
-            bool downloaded = await client.DownloadFileAsync(downloadUrl!, targetPath, release.File.SizeBytes, progress).ConfigureAwait(true);
+            bool downloaded = await client.DownloadFileAsync(urlResult.Url!, targetPath, release.File.SizeBytes, progress).ConfigureAwait(true);
             if (!downloaded)
             {
                 report("Não foi possível concluir o download. Verifique sua conexão e tente novamente.", true);
@@ -1134,6 +1194,7 @@ public class ConnectorWindow : Window
                 }
                 else
                 {
+                    _sessionExpired = false;
                     string? keysWarning = syncResult.VerificationWarning;
                     SetFeedback(
                         keysWarning ?? $"Tudo pronto! {syncResult.GrantedCount} plugin(s) liberado(s) neste computador.",
@@ -1164,12 +1225,21 @@ public class ConnectorWindow : Window
         try
         {
             var session = LeaseStorage.LoadSession();
+            SessionState sessionState = LoginRequirement.Evaluate(session);
+            if (sessionState == SessionState.Expired)
+            {
+                LeaseStorage.ClearSession();
+                _sessionExpired = true;
+                SetFeedback(ConnectorApiClient.SessionExpiredMessage, UiTheme.Accent);
+                return;
+            }
+
             var client = new ConnectorApiClient();
 
             SyncResult result;
-            if (session.HasValue && !string.IsNullOrWhiteSpace(session.Value.Token))
+            if (sessionState == SessionState.Active)
             {
-                result = await client.SyncMasterEntitlementsAsync(session.Value.Token).ConfigureAwait(true);
+                result = await client.SyncMasterEntitlementsAsync(session!.Value.Token!).ConfigureAwait(true);
             }
             else
             {
@@ -1185,6 +1255,11 @@ public class ConnectorWindow : Window
             }
             else
             {
+                if (result.IsSessionExpired)
+                {
+                    _sessionExpired = true;
+                }
+
                 SetFeedback(result.Message, UiTheme.Accent);
             }
         }
@@ -1221,10 +1296,15 @@ public class ConnectorWindow : Window
                 _txtManualKey.Clear();
 
                 var session = LeaseStorage.LoadSession();
-                if (session.HasValue && !string.IsNullOrWhiteSpace(session.Value.Token))
+                SessionState sessionState = LoginRequirement.Evaluate(session);
+                if (sessionState == SessionState.Active)
                 {
                     SetFeedback("Chave ativada! Atualizando suas licenças...", UiTheme.Primary);
-                    var sync = await client.SyncMasterEntitlementsAsync(session.Value.Token).ConfigureAwait(true);
+                    var sync = await client.SyncMasterEntitlementsAsync(session!.Value.Token!).ConfigureAwait(true);
+                    if (sync.IsSessionExpired)
+                    {
+                        _sessionExpired = true;
+                    }
 
                     string? keysWarning = sync.VerificationWarning;
                     SetFeedback(
@@ -1232,7 +1312,12 @@ public class ConnectorWindow : Window
                             ? keysWarning ?? $"Chave ativada! {sync.GrantedCount} plugin(s) liberado(s) neste computador."
                             : $"Chave ativada, mas não foi possível atualizar as licenças agora: {sync.Message}",
                         sync.Success && keysWarning == null ? UiTheme.Primary : UiTheme.Accent);
-
+                }
+                else if (sessionState == SessionState.Expired)
+                {
+                    LeaseStorage.ClearSession();
+                    _sessionExpired = true;
+                    SetFeedback("Chave ativada! Sua sessão expirou — entre com sua conta novamente para trazer suas licenças.", UiTheme.Accent);
                 }
                 else
                 {
@@ -1266,6 +1351,7 @@ public class ConnectorWindow : Window
 
         if (confirm == MessageBoxResult.Yes)
         {
+            _sessionExpired = false;
             LeaseStorage.ClearAll();
             SetFeedback("Você saiu da conta.", UiTheme.TextSecondary);
             RefreshUiFromStorage();
@@ -1339,7 +1425,14 @@ public class ConnectorWindow : Window
             _txtUpdateStatus.Visibility = Visibility.Visible;
         }
 
-        string? token = SessionToken();
+        var (token, expired) = TryGetActiveSessionToken();
+        if (expired)
+        {
+            TransitionToSessionExpired();
+            Report(ConnectorApiClient.SessionExpiredMessage, true);
+            return;
+        }
+
         if (token == null)
         {
             Report("Entre com sua conta para baixar a atualização.", true);
@@ -1360,6 +1453,7 @@ public class ConnectorWindow : Window
                 UpdatePackageVerifier.GetTargetFilePath(_latestRelease.Version),
                 token,
                 Report,
+                TransitionToSessionExpired,
                 "Baixando atualização",
                 "Salve seu trabalho e feche o Revit. A instalação continua sozinha e mantém as versões do Revit que você escolheu.",
                 "Baixar e instalar").ConfigureAwait(true);

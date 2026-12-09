@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using NodeAec.Connector.Auth;
 using NodeAec.Connector.Config;
 using NodeAec.Connector.Models;
 using NodeAec.Connector.Plugins;
@@ -35,6 +36,9 @@ internal enum PluginTone
 
     /// <summary>Installed on this computer, but not a product of this account.</summary>
     NotOwned,
+
+    /// <summary>Session expired — local lease may be stale so ownership cannot be asserted.</summary>
+    SessionExpired,
 }
 
 /// <summary>Plugin list branch in <c>ConnectorWindow.RenderPlugins</c>.</summary>
@@ -42,6 +46,9 @@ internal enum PluginsView
 {
     /// <summary>No local session — sign-in call to action.</summary>
     LoggedOut,
+
+    /// <summary>Saved session expired — sign-in again to refresh licenses.</summary>
+    SessionExpired,
 
     /// <summary>Active session but no linked products — empty state + catalog.</summary>
     Empty,
@@ -61,6 +68,14 @@ internal static class UiState
     /// <summary>"Logged out" branch text of the plugin list.</summary>
     internal const string LoggedOutPluginsText = "Entre com sua conta para ver seus plugins aqui.";
 
+    /// <summary>"Session expired" branch text of the plugin list.</summary>
+    internal const string SessionExpiredPluginsText =
+        "Sua sessão expirou. Entre com sua conta novamente para ver e atualizar seus plugins.";
+
+    /// <summary>Status strip text when the user session has expired.</summary>
+    internal const string SessionExpiredStatusText =
+        "Sua sessão expirou. Entre com sua conta novamente para atualizar suas licenças.";
+
     /// <summary>Empty-state text of the plugin list.</summary>
     internal const string NoPluginsText = "Nenhum plugin vinculado à sua conta ainda.";
 
@@ -75,14 +90,27 @@ internal static class UiState
 
     /// <summary>
     /// Maps the local session to the account row: signed in, the title is the user's name
-    /// (or the email when there is no name) and the hint is the email; signed out, a
-    /// sign-in call to action. A missing session or one without email counts as logged out.
+    /// (or the email when there is no name) and the hint is the email; when the session has
+    /// expired, prompts to sign in again; signed out, a sign-in call to action.
+    /// A missing session or one without email counts as logged out.
     /// </summary>
     /// <param name="name">Session user name (optional).</param>
     /// <param name="email">Session email; blank/null ⇒ logged out.</param>
+    /// <param name="sessionExpired">Whether the saved session token has expired or was rejected.</param>
     /// <returns>Title, hint, and button visibility.</returns>
-    internal static (string Title, string Hint, bool ShowLogin, bool ShowLogout) Account(string? name, string? email)
+    internal static (string Title, string Hint, bool ShowLogin, bool ShowLogout) Account(
+        string? name,
+        string? email,
+        bool sessionExpired = false)
     {
+        if (sessionExpired)
+        {
+            string hint = !string.IsNullOrWhiteSpace(email)
+                ? $"Entre novamente com sua conta ({email!.Trim()}) para atualizar suas licenças e plugins."
+                : "Entre novamente com sua conta Node.aec para atualizar suas licenças e plugins.";
+            return ("Sua sessão expirou", hint, ShowLogin: true, ShowLogout: false);
+        }
+
         if (!string.IsNullOrWhiteSpace(email))
         {
             // Guaranteed by the test above: annotated (NotNullWhen) on .NET 8, an oblique
@@ -178,16 +206,24 @@ internal static class UiState
 
     /// <summary>
     /// Status label and tone of a row: the license status for owned products,
-    /// "Sem licença nesta conta" for a plugin installed here that the account does not own.
+    /// "Sem licença nesta conta" for a plugin installed here that the account does not own
+    /// (only when the session is active — with an expired session, ownership cannot be
+    /// asserted from a potentially stale local lease).
     /// </summary>
     /// <param name="row">The row.</param>
     /// <param name="now">Current time.</param>
+    /// <param name="sessionExpired">Whether the user session has expired.</param>
     /// <returns>Label text and tone.</returns>
-    internal static (string Text, PluginTone Tone) RowStatus(PluginRow row, DateTimeOffset now)
+    internal static (string Text, PluginTone Tone) RowStatus(PluginRow row, DateTimeOffset now, bool sessionExpired = false)
     {
-        return row.Entitlement == null
-            ? ("Sem licença nesta conta", PluginTone.NotOwned)
-            : PluginStatus(row.Entitlement, now);
+        if (row.Entitlement == null)
+        {
+            return sessionExpired
+                ? ("Sessão expirada — entre para verificar", PluginTone.SessionExpired)
+                : ("Sem licença nesta conta", PluginTone.NotOwned);
+        }
+
+        return PluginStatus(row.Entitlement, now);
     }
 
     /// <summary>
@@ -259,15 +295,25 @@ internal static class UiState
     }
 
     /// <summary>
-    /// Maps the local lease to the license status text and its tone.
-    /// Branch order: no token → unreadable → missing/out-of-range <c>exp</c> (M5) →
-    /// expired → all good. Never prints 01/01/1970 and never throws.
+    /// Maps the local lease (and session expiration state) to the license status text and its tone.
+    /// Branch order: expired session → no token → unreadable → missing/out-of-range <c>exp</c> (M5) →
+    /// expired lease → all good. Never prints 01/01/1970, never throws, and never displays
+    /// "Tudo certo" when the user session has expired.
     /// </summary>
     /// <param name="leaseJwt">Master lease token loaded from disk (or null/empty).</param>
     /// <param name="payload">Decoded payload; null when the token could not be read.</param>
+    /// <param name="sessionExpired">Whether the user session has expired or was rejected.</param>
     /// <returns>Displayed text and color tone.</returns>
-    internal static (string Text, LicenseStatusTone Tone) LicenseStatus(string? leaseJwt, MasterLeasePayload? payload)
+    internal static (string Text, LicenseStatusTone Tone) LicenseStatus(
+        string? leaseJwt,
+        MasterLeasePayload? payload,
+        bool sessionExpired = false)
     {
+        if (sessionExpired)
+        {
+            return (SessionExpiredStatusText, LicenseStatusTone.Warning);
+        }
+
         if (string.IsNullOrWhiteSpace(leaseJwt))
         {
             return ("Nenhuma licença encontrada neste computador ainda.", LicenseStatusTone.Neutral);
@@ -302,8 +348,25 @@ internal static class UiState
     /// <returns>Branch to render.</returns>
     internal static PluginsView PluginsBranch(bool isLoggedIn, int entitlementCount)
     {
-        if (!isLoggedIn) return PluginsView.LoggedOut;
-        return entitlementCount == 0 ? PluginsView.Empty : PluginsView.List;
+        return PluginsBranch(isLoggedIn ? SessionState.Active : SessionState.LoggedOut, entitlementCount);
+    }
+
+    /// <summary>
+    /// Picks the plugin-list branch from the evaluated <see cref="SessionState"/>:
+    /// logged-out and expired sessions both hide stale rows so installed plugins are never
+    /// falsely labeled "Sem licença nesta conta".
+    /// </summary>
+    /// <param name="sessionState">Current local session state.</param>
+    /// <param name="entitlementCount">Item count of the decoded lease.</param>
+    /// <returns>Branch to render.</returns>
+    internal static PluginsView PluginsBranch(SessionState sessionState, int entitlementCount)
+    {
+        return sessionState switch
+        {
+            SessionState.LoggedOut => PluginsView.LoggedOut,
+            SessionState.Expired => PluginsView.SessionExpired,
+            _ => entitlementCount == 0 ? PluginsView.Empty : PluginsView.List,
+        };
     }
 
     /// <summary>
