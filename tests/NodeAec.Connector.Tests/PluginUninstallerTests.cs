@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using NodeAec.Connector.Config;
 using NodeAec.Connector.Plugins;
@@ -56,6 +57,52 @@ public class PluginUninstallerTests : IDisposable
 
     private static string ProductJson(string slug, string version = "1.0.0") =>
         $"{{\"productSlug\": \"{slug}\", \"version\": \"{version}\"}}";
+
+    /// <summary>
+    /// Creates a directory reparse point at <paramref name="linkPath"/> pointing to <paramref name="targetPath"/>.
+    /// Windows may deny <see cref="Directory.CreateSymbolicLink"/> without Developer Mode or elevation, so it
+    /// falls back to an NTFS junction, which non-elevated users can create. Linux has no such fallback:
+    /// failures propagate so symbolic-link coverage is never silently skipped there.
+    /// </summary>
+    /// <returns><c>true</c> when the link (or junction) exists afterwards; <c>false</c> when it could not be created.</returns>
+    private static bool TryCreateDirectoryReparsePoint(string linkPath, string targetPath)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(linkPath, targetPath);
+            return true;
+        }
+        catch (Exception ex) when (OperatingSystem.IsWindows() && (ex is IOException || ex is UnauthorizedAccessException))
+        {
+            var startInfo = new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{linkPath}\" \"{targetPath}\"")
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            using Process? process = Process.Start(startInfo);
+            process?.WaitForExit(5000);
+            return Directory.Exists(linkPath);
+        }
+    }
+
+    /// <summary>
+    /// Creates a file symbolic link at <paramref name="linkPath"/> pointing to <paramref name="targetPath"/>.
+    /// Windows has no junction equivalent for files, so when the OS refuses the link the test is skipped by
+    /// returning <c>false</c>. Linux keeps the original behavior: failures propagate.
+    /// </summary>
+    /// <returns><c>true</c> when the symbolic link was created; <c>false</c> when Windows refused it.</returns>
+    private static bool TryCreateFileSymbolicLink(string linkPath, string targetPath)
+    {
+        try
+        {
+            File.CreateSymbolicLink(linkPath, targetPath);
+            return true;
+        }
+        catch (Exception ex) when (OperatingSystem.IsWindows() && (ex is IOException || ex is UnauthorizedAccessException))
+        {
+            return false;
+        }
+    }
 
     private static PendingUninstallEntry Pending(string slug, string bundlePath) => new()
     {
@@ -193,7 +240,7 @@ public class PluginUninstallerTests : IDisposable
         string sentinel = Path.Combine(target, "sentinel.txt");
         File.WriteAllText(sentinel, "must survive");
         string link = Path.Combine(machine, "Linked.bundle");
-        Directory.CreateSymbolicLink(link, target);
+        if (!TryCreateDirectoryReparsePoint(link, target)) return;
 
         Assert.False(PluginUninstaller.IsManagedBundleForSlug(link, SampleSlug, new[] { machine }));
 
@@ -219,7 +266,7 @@ public class PluginUninstallerTests : IDisposable
 
         string productFile = Path.Combine(bundle, PluginInventory.ProductFileName);
         File.Delete(productFile);
-        File.CreateSymbolicLink(productFile, externalProductFile);
+        if (!TryCreateFileSymbolicLink(productFile, externalProductFile)) return;
 
         Assert.False(PluginUninstaller.IsManagedBundleForSlug(bundle, SampleSlug, new[] { machine }));
     }
