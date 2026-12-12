@@ -299,7 +299,164 @@ public class PluginInventoryTests : IDisposable
         Assert.False(PluginInventory.CanUninstall(row));
     }
 
+    // ---------- Pending uninstalls survive an unknown catalog/inventory ----------
+
+    private static PendingUninstallEntry Pending(string slug, string path) => new()
+    {
+        Slug = slug,
+        BundlePath = path,
+        RequestedAtUtc = DateTimeOffset.UtcNow,
+        Reason = PendingUninstallReasons.Permission,
+    };
+
+    [Fact]
+    public void AttachPendingUninstalls_WithoutCatalogRow_AddsRowFromBundleFolder()
+    {
+        var rows = PluginInventory.AttachPendingUninstalls(
+            Array.Empty<PluginRow>(),
+            new[] { Pending("cotafachada", @"C:\ProgramData\Autodesk\ApplicationPlugins\CotaFachada.bundle") },
+            ConnectorConfig.ProductSlug);
+
+        var row = Assert.Single(rows);
+        Assert.Equal("cotafachada", row.Slug);
+        Assert.Equal("CotaFachada", row.Name);
+        Assert.Equal(InstallState.Installed, row.State);
+        Assert.NotNull(row.PendingUninstall);
+        Assert.False(PluginInventory.CanUninstall(row)); // the pending action is separate
+    }
+
+    [Fact]
+    public void AttachPendingUninstalls_NotInstalledRow_IsUpgradedToInstalled()
+    {
+        var owned = new PluginRow
+        {
+            Entitlement = Owned("cotafachada", "Cota Fachada"),
+            Slug = "cotafachada",
+            Name = "Cota Fachada",
+            State = InstallState.NotInstalled,
+        };
+
+        var rows = PluginInventory.AttachPendingUninstalls(
+            new[] { owned },
+            new[] { Pending("cotafachada", @"C:\ProgramData\Autodesk\ApplicationPlugins\CotaFachada.bundle") },
+            ConnectorConfig.ProductSlug);
+
+        var row = Assert.Single(rows);
+        Assert.Same(owned, row);
+        Assert.Equal("Cota Fachada", row.Name);
+        Assert.Equal(InstallState.Installed, row.State);
+        Assert.NotNull(row.Installed);
+        Assert.NotNull(row.PendingUninstall);
+    }
+
+    [Fact]
+    public void AttachPendingUninstalls_IgnoresConnectorAndInvalidSlugs()
+    {
+        var rows = PluginInventory.AttachPendingUninstalls(
+            Array.Empty<PluginRow>(),
+            new[]
+            {
+                Pending(ConnectorConfig.ProductSlug, @"C:\ProgramData\Autodesk\ApplicationPlugins\Connector.bundle"),
+                Pending("../escape", @"C:\ProgramData\Autodesk\ApplicationPlugins\Evil.bundle"),
+            },
+            ConnectorConfig.ProductSlug);
+
+        Assert.Empty(rows);
+    }
+
+    [Fact]
+    public void AttachPendingUninstalls_SameSlugTwice_AddsOneRowAndKeepsTheExistingRow()
+    {
+        var rows = PluginInventory.AttachPendingUninstalls(
+            Array.Empty<PluginRow>(),
+            new[]
+            {
+                Pending("cotafachada", @"C:\ProgramData\Autodesk\ApplicationPlugins\CotaFachada.bundle"),
+                Pending("cotafachada", @"C:\ProgramData\Autodesk\ApplicationPlugins\CotaFachada2.bundle"),
+            },
+            ConnectorConfig.ProductSlug);
+
+        Assert.Single(rows);
+        Assert.NotNull(rows[0].PendingUninstall);
+    }
+
+    // ---------- Cross-copy success ----------
+
+    [Theory]
+    [InlineData(false, false, false, true)]
+    [InlineData(true, false, false, false)]
+    [InlineData(true, true, false, true)]
+    [InlineData(true, false, true, true)]
+    public void HasRemainingCopy_RequiresACompleteScanAndNoCopyOrPendingEntry(
+        bool scanCompleted,
+        bool hasPending,
+        bool hasInstalled,
+        bool expected)
+    {
+        var installed = hasInstalled
+            ? new[] { new InstalledBundle { ProductSlug = "cotafachada", BundlePath = @"C:\x\CotaFachada.bundle" } }
+            : Array.Empty<InstalledBundle>();
+        var pending = hasPending
+            ? new[] { new PendingUninstallEntry { Slug = "cotafachada", BundlePath = @"C:\x\CotaFachada.bundle" } }
+            : Array.Empty<PendingUninstallEntry>();
+
+        Assert.Equal(
+            expected,
+            PluginInventory.HasRemainingCopy(installed, pending, "cotafachada", scanCompleted));
+    }
+
+    [Fact]
+    public void ScanWithStatus_UnreadableRoot_IsNotReportedAsAnEmptyScan()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // Unix mode simulation only; the Windows ACL case is manual.
+        }
+
+        string root = Path.Combine(_root, "unreadable");
+        Directory.CreateDirectory(root);
+        File.SetUnixFileMode(root, UnixFileMode.None);
+        try
+        {
+            var scan = InstalledBundleScanner.ScanWithStatus(new[] { root });
+
+            Assert.Empty(scan.Bundles);
+            Assert.False(scan.Completed);
+        }
+        finally
+        {
+            File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
     // ---------- Scan (temporary folders) ----------
+
+    /// <summary>A readable root can still contain a bundle whose identity cannot be inspected.</summary>
+    [Fact]
+    public void ScanWithStatus_UnreadableBundle_IsIncomplete()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // The Windows ACL case is manual.
+        }
+
+        string root = Path.Combine(_root, "machine");
+        string folder = "Sample.bundle";
+        WriteBundle(root, folder, "{\"productSlug\":\"revit-sample-plugin\",\"version\":\"1.0.0\"}", null);
+        string bundle = Path.Combine(root, folder);
+        UnixFileMode mode = File.GetUnixFileMode(bundle);
+        File.SetUnixFileMode(bundle, UnixFileMode.None);
+        try
+        {
+            var scan = InstalledBundleScanner.ScanWithStatus(new[] { root });
+
+            Assert.False(scan.Completed);
+        }
+        finally
+        {
+            File.SetUnixFileMode(bundle, mode);
+        }
+    }
 
     private void WriteBundle(string root, string folder, string? productJson, string? packageXml)
     {

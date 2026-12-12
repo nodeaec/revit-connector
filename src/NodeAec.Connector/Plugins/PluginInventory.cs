@@ -119,6 +119,12 @@ internal sealed class PluginRow
     /// <summary>Display name.</summary>
     public string Name { get; set; } = string.Empty;
 
+    /// <summary>
+    /// Pending uninstall entry for this row, when the bundle could not be removed automatically.
+    /// The window uses it for the pending label, the explanatory text and the administrator action.
+    /// </summary>
+    public PendingUninstallEntry? PendingUninstall { get; set; }
+
     /// <summary><c>true</c> when the account owns the product.</summary>
     public bool IsOwned => Entitlement != null;
 }
@@ -308,6 +314,141 @@ internal static class PluginInventory
     }
 
     /// <summary>
+    /// Adds the locally pending removals to the list even when the catalog does not know the
+    /// product or its metadata was already partially deleted. A slug that already has a row is
+    /// marked as pending and, when it had no installed bundle, upgraded to Installed using the
+    /// pending folder. A new row is appended for a pending slug with no row, named after the
+    /// bundle folder (e.g. <c>CotaFachada</c>) so the action stays visible offline or without an
+    /// entitlement. The Connector's own slug and malformed entries are ignored.
+    /// </summary>
+    /// <param name="rows">Rows built from catalog × installed bundles.</param>
+    /// <param name="pending">Pending entries loaded from disk.</param>
+    /// <param name="hiddenSlug">Slug never listed (the Connector).</param>
+    /// <returns>The same rows plus one row per pending slug without one.</returns>
+    internal static IReadOnlyList<PluginRow> AttachPendingUninstalls(
+        IEnumerable<PluginRow> rows,
+        IEnumerable<PendingUninstallEntry>? pending,
+        string hiddenSlug)
+    {
+        var result = rows == null ? new List<PluginRow>() : rows.Where(row => row != null).ToList();
+        if (pending == null)
+        {
+            return result;
+        }
+
+        var bySlug = new Dictionary<string, PluginRow>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in result)
+        {
+            if (!string.IsNullOrWhiteSpace(row.Slug) && !bySlug.ContainsKey(row.Slug))
+            {
+                bySlug[row.Slug] = row;
+            }
+        }
+
+        foreach (var entry in pending)
+        {
+            if (entry == null ||
+                !ProductSlugs.IsValid(entry.Slug) ||
+                string.Equals(entry.Slug, hiddenSlug, StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(entry.BundlePath))
+            {
+                continue;
+            }
+
+            if (bySlug.TryGetValue(entry.Slug, out var existing))
+            {
+                existing.PendingUninstall ??= entry;
+                if (existing.Installed == null)
+                {
+                    existing.Installed = new InstalledBundle
+                    {
+                        ProductSlug = entry.Slug,
+                        BundlePath = entry.BundlePath,
+                        DisplayName = BundleDisplayName(entry),
+                    };
+                }
+
+                existing.State = InstallState.Installed;
+                continue;
+            }
+
+            string name = BundleDisplayName(entry);
+            var created = new PluginRow
+            {
+                Slug = entry.Slug,
+                Name = name,
+                State = InstallState.Installed,
+                Installed = new InstalledBundle
+                {
+                    ProductSlug = entry.Slug,
+                    BundlePath = entry.BundlePath,
+                    DisplayName = name,
+                },
+                PendingUninstall = entry,
+            };
+            result.Add(created);
+            bySlug[entry.Slug] = created;
+        }
+
+        return result;
+    }
+
+    /// <summary>Human-readable name derived from the bundle folder, used without catalog metadata.</summary>
+    private static string BundleDisplayName(PendingUninstallEntry entry)
+    {
+        try
+        {
+            string path = entry.BundlePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, '\\', '/');
+            int separator = path.LastIndexOfAny(new[] { '\\', '/' });
+            string folder = separator >= 0 ? path.Substring(separator + 1) : path;
+            if (folder.EndsWith(".bundle", StringComparison.OrdinalIgnoreCase))
+            {
+                folder = folder.Substring(0, folder.Length - ".bundle".Length);
+            }
+
+            return string.IsNullOrWhiteSpace(folder) ? entry.Slug : folder;
+        }
+        catch
+        {
+            return entry.Slug;
+        }
+    }
+
+    /// <summary>
+    /// Whether another copy or pending entry of <paramref name="slug"/> may still be present.
+    /// An incomplete scan counts as "may still be present": an unreadable root or bundle metadata
+    /// is never treated as proof that the product is gone. A product-level success message may
+    /// only be shown when this returns <c>false</c>.
+    /// </summary>
+    /// <param name="installed">Bundles from the last scan; <c>null</c> when not scanned.</param>
+    /// <param name="pending">Pending entries from the queue.</param>
+    /// <param name="slug">Product slug.</param>
+    /// <param name="scanCompleted">Whether the scan read every root and metadata file.</param>
+    /// <returns><c>true</c> when another copy or pending entry remains.</returns>
+    internal static bool HasRemainingCopy(
+        IReadOnlyList<InstalledBundle>? installed,
+        IEnumerable<PendingUninstallEntry>? pending,
+        string slug,
+        bool scanCompleted)
+    {
+        if (!scanCompleted)
+        {
+            return true;
+        }
+
+        if (pending != null &&
+            pending.Any(entry => entry != null &&
+                                 string.Equals(entry.Slug, slug, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        return installed != null &&
+               installed.Any(bundle => bundle != null &&
+                                       string.Equals(bundle.ProductSlug, slug, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
     /// Whether the row offers "Desinstalar": only an installed Node.aec bundle whose slug is
     /// valid and is not the Connector's own (the Connector is removed by its own Setup, never
     /// by the plugin list).
@@ -317,6 +458,7 @@ internal static class PluginInventory
     internal static bool CanUninstall(PluginRow row)
     {
         return row != null &&
+               row.PendingUninstall == null &&
                row.State == InstallState.Installed &&
                row.Installed != null &&
                ProductSlugs.IsValid(row.Slug) &&

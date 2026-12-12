@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Text.Json;
 using NodeAec.Connector.Config;
 using NodeAec.Connector.Plugins;
 using Xunit;
@@ -114,6 +115,336 @@ public class PluginUninstallerTests : IDisposable
     private void SavePending(params PendingUninstallEntry[] entries)
     {
         Assert.True(PendingUninstallStore.Save(_pendingFile, entries));
+    }
+
+    /// <summary>
+    /// Reads one property from the first entry serialized in the pending file, without binding to
+    /// <see cref="PendingUninstallEntry"/>: a property added by a fix is absent on the old build,
+    /// so the test fails for the real defect instead of failing to compile.
+    /// </summary>
+    private static bool TryReadPendingJsonProperty(string filePath, string name, out string? value)
+    {
+        using var doc = JsonDocument.Parse(File.ReadAllText(filePath));
+        value = null;
+        if (doc.RootElement.ValueKind != JsonValueKind.Array || doc.RootElement.GetArrayLength() == 0)
+        {
+            return false;
+        }
+
+        if (!doc.RootElement[0].TryGetProperty(name, out var property))
+        {
+            return false;
+        }
+
+        value = property.ValueKind == JsonValueKind.String ? property.GetString() : property.ToString();
+        return true;
+    }
+
+    // ---------- Permission is not "file in use"; pending is never discarded ----------
+
+    [Fact]
+    public void Uninstall_PermissionDenied_DoesNotAskToCloseRevitAndMentionsAdministrator()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        Action<string> delete = _ => throw new UnauthorizedAccessException("denied");
+
+        var result = PluginUninstaller.Uninstall(SampleSlug, new[] { machine }, _pendingFile, delete);
+
+        Assert.NotEqual(UninstallOutcome.PendingRestart, result.Outcome);
+        Assert.DoesNotContain("Feche o Revit", result.Message);
+        Assert.Contains("administrador", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(Directory.Exists(bundle));
+    }
+
+    [Fact]
+    public void Uninstall_DeleteReportsNoErrorButDirectoryRemains_IsNotReportedAsRemoved()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+
+        var result = PluginUninstaller.Uninstall(SampleSlug, new[] { machine }, _pendingFile, _ => { });
+
+        Assert.NotEqual(UninstallOutcome.Removed, result.Outcome);
+        Assert.True(Directory.Exists(bundle));
+    }
+
+    [Fact]
+    public void Uninstall_ManifestPermissionDenied_IsClassifiedAsPermissionNotLock()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        Action<string> deleteDirectory = _ => throw new IOException("folder locked");
+        Action<string> deleteFile = _ => throw new UnauthorizedAccessException("manifest denied");
+
+        var result = PluginUninstaller.Uninstall(
+            SampleSlug, new[] { machine }, _pendingFile, deleteDirectory, deleteFile);
+
+        Assert.Equal(UninstallOutcome.PermissionDenied, result.Outcome);
+        Assert.Contains("administrador", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Feche o Revit", result.Message);
+
+        var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.Equal(PendingUninstallReasons.Permission, entry.Reason);
+        Assert.False(entry.ManifestRemoved);
+        Assert.True(File.Exists(Path.Combine(bundle, PackageContentsFileName)));
+    }
+
+    [Fact]
+    public void Uninstall_ManifestLocked_IsClassifiedAsLocked()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        Action<string> deleteDirectory = _ => throw new IOException("folder locked");
+        Action<string> deleteFile = _ => throw new IOException("manifest locked");
+
+        var result = PluginUninstaller.Uninstall(
+            SampleSlug, new[] { machine }, _pendingFile, deleteDirectory, deleteFile);
+
+        Assert.Equal(UninstallOutcome.PendingRestart, result.Outcome);
+        Assert.Equal(PluginUninstaller.PendingRestartMessage, result.Message);
+
+        var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.Equal(PendingUninstallReasons.Locked, entry.Reason);
+        Assert.False(entry.ManifestRemoved);
+        Assert.True(File.Exists(Path.Combine(bundle, PackageContentsFileName)));
+    }
+
+    [Fact]
+    public void ReplayPending_DeletesManifestBeforeFolderAndKeepsProductMetadata()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        SavePending(Pending(SampleSlug, bundle));
+        bool manifestPresentWhenFolderDeleteRan = true;
+        Action<string> delete = path =>
+        {
+            manifestPresentWhenFolderDeleteRan = File.Exists(Path.Combine(path, PackageContentsFileName));
+            throw new IOException("DLL in use");
+        };
+
+        var result = PluginUninstaller.ReplayPending(new[] { machine }, _pendingFile, delete);
+
+        Assert.False(manifestPresentWhenFolderDeleteRan);
+        Assert.Equal(0, result.Removed);
+        Assert.Equal(1, result.StillPending);
+        Assert.True(File.Exists(Path.Combine(bundle, PluginInventory.ProductFileName)));
+
+        var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.Equal(PendingUninstallReasons.Locked, entry.Reason);
+        Assert.True(entry.ManifestRemoved);
+    }
+
+    [Fact]
+    public void ReplayPending_DeleteReturnsButFolderRemains_IsNotReportedRemoved()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        SavePending(Pending(SampleSlug, bundle));
+
+        var result = PluginUninstaller.ReplayPending(new[] { machine }, _pendingFile, _ => { });
+
+        Assert.Equal(0, result.Removed);
+        Assert.Equal(1, result.StillPending);
+        Assert.Equal(0, result.Discarded);
+        Assert.True(Directory.Exists(bundle));
+    }
+
+    [Fact]
+    public void PendingUninstallStore_Add_RefreshesLegacyReasonWithoutChangingTimeOrAttempts()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        var legacy = Pending(SampleSlug, bundle);
+        legacy.RequestedAtUtc = new DateTimeOffset(2026, 12, 12, 3, 20, 18, 570, TimeSpan.Zero);
+        legacy.Attempts = 2;
+        SavePending(legacy);
+
+        var update = Pending(SampleSlug, bundle);
+        update.Reason = PendingUninstallReasons.Permission;
+        update.ManifestRemoved = true;
+
+        Assert.True(PendingUninstallStore.Add(_pendingFile, new[] { update }));
+
+        var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.Equal(legacy.RequestedAtUtc, entry.RequestedAtUtc);
+        Assert.Equal(2, entry.Attempts);
+        Assert.Equal(PendingUninstallReasons.Permission, entry.Reason);
+        Assert.True(entry.ManifestRemoved);
+    }
+
+    [Fact]
+    public void ReplayPending_PermissionFailure_RecordsPermissionReason()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        SavePending(Pending(SampleSlug, bundle));
+        Action<string> delete = _ => throw new UnauthorizedAccessException("denied");
+
+        var result = PluginUninstaller.ReplayPending(new[] { machine }, _pendingFile, delete);
+
+        Assert.Equal(1, result.StillPending);
+        Assert.True(TryReadPendingJsonProperty(_pendingFile, "reason", out string? reason));
+        Assert.Equal("permission", reason);
+    }
+
+    [Fact]
+    public void ReplayPending_PersistentPermissionFailure_NeverDiscardsEntry()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        SavePending(Pending(SampleSlug, bundle));
+        Action<string> delete = _ => throw new UnauthorizedAccessException("permanent denial");
+
+        for (int attempt = 1; attempt <= 5; attempt++)
+        {
+            var result = PluginUninstaller.ReplayPending(new[] { machine }, _pendingFile, delete);
+
+            Assert.Equal(0, result.Removed);
+            Assert.Equal(1, result.StillPending);
+            Assert.Equal(0, result.Discarded);
+            var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+            Assert.Equal(attempt, entry.Attempts);
+        }
+
+        Assert.True(Directory.Exists(bundle));
+    }
+
+    [Fact]
+    public void Uninstall_UnreadableRoot_DoesNotReportProductRemoved()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // Unix mode simulation only; the Windows ACL case is manual.
+        }
+
+        string machine = NewRoot("machine");
+        CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        string unreadable = NewRoot("unreadable");
+        File.SetUnixFileMode(unreadable, UnixFileMode.None);
+        try
+        {
+            var result = PluginUninstaller.Uninstall(
+                SampleSlug,
+                new[] { machine, unreadable },
+                _pendingFile);
+
+            Assert.NotEqual(UninstallOutcome.Removed, result.Outcome);
+        }
+        finally
+        {
+            File.SetUnixFileMode(unreadable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+    }
+
+    [Fact]
+    public void ReplayPending_MissingProductMetadata_KeepsPendingEntry()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        SavePending(Pending(SampleSlug, bundle));
+        File.Delete(Path.Combine(bundle, PluginInventory.ProductFileName));
+
+        var result = PluginUninstaller.ReplayPending(new[] { machine }, _pendingFile);
+
+        Assert.Equal(0, result.Removed);
+        Assert.Equal(1, result.StillPending);
+        Assert.Equal(0, result.Discarded);
+        Assert.True(File.Exists(_pendingFile));
+        Assert.True(Directory.Exists(bundle));
+    }
+
+    [Fact]
+    public void ReplayPending_UnreadableProductMetadata_KeepsPendingEntry()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // setting a Unix mode is not available; the Windows ACL case is manual.
+        }
+
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        SavePending(Pending(SampleSlug, bundle));
+        string productFile = Path.Combine(bundle, PluginInventory.ProductFileName);
+        File.SetUnixFileMode(productFile, UnixFileMode.None);
+        try
+        {
+            var result = PluginUninstaller.ReplayPending(new[] { machine }, _pendingFile);
+
+            Assert.Equal(0, result.Removed);
+            Assert.Equal(1, result.StillPending);
+            Assert.Equal(0, result.Discarded);
+            Assert.True(File.Exists(_pendingFile));
+        }
+        finally
+        {
+            File.SetUnixFileMode(productFile, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
+    [Fact]
+    public void Uninstall_PartialDeletion_RetainsProductMetadata()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // the Unix mode simulated denial has no direct Windows equivalent here.
+        }
+
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        File.WriteAllText(Path.Combine(bundle, "locked-file.dll"), "in use");
+        UnixFileMode originalMode = File.GetUnixFileMode(bundle);
+        File.SetUnixFileMode(bundle, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            var result = PluginUninstaller.Uninstall(SampleSlug, new[] { machine }, _pendingFile);
+
+            Assert.NotEqual(UninstallOutcome.Removed, result.Outcome);
+            Assert.True(File.Exists(Path.Combine(bundle, PluginInventory.ProductFileName)));
+            Assert.True(File.Exists(_pendingFile));
+        }
+        finally
+        {
+            File.SetUnixFileMode(bundle, originalMode);
+        }
+    }
+
+    /// <summary>Payload deletion stops if identity is lost after the initial bundle check.</summary>
+    [Fact]
+    public void Uninstall_ProductMetadataDisappearsBeforePayloadDeletion_KeepsPendingEntry()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        string payload = Path.Combine(bundle, "Plugin.dll");
+        File.WriteAllText(payload, "payload");
+
+        var result = PluginUninstaller.Uninstall(SampleSlug, new[] { machine }, _pendingFile, deleteFile: manifest =>
+        {
+            File.Delete(manifest);
+            File.Delete(Path.Combine(bundle, PluginInventory.ProductFileName));
+        });
+
+        Assert.NotEqual(UninstallOutcome.Removed, result.Outcome);
+        Assert.True(File.Exists(payload));
+        Assert.Single(PendingUninstallStore.Load(_pendingFile));
+    }
+
+    [Fact]
+    public void PendingUninstallStore_LoadsLegacyEntryFromPreviousRelease()
+    {
+        File.WriteAllText(
+            _pendingFile,
+            "[{\"slug\":\"revit-sample-plugin\"," +
+            "\"bundlePath\":\"C:\\\\ProgramData\\\\Autodesk\\\\ApplicationPlugins\\\\Sample.bundle\"," +
+            "\"requestedAtUtc\":\"2026-12-12T03:20:18.57Z\",\"attempts\":2}]");
+
+        var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+
+        Assert.Equal(SampleSlug, entry.Slug);
+        Assert.Equal(2, entry.Attempts);
+        Assert.Equal(new DateTimeOffset(2026, 12, 12, 3, 20, 18, 570, TimeSpan.Zero), entry.RequestedAtUtc);
+        Assert.Null(entry.Reason);
+        Assert.False(entry.ManifestRemoved);
     }
 
     // ---------- Guard: only a managed bundle of the requested product is deleted ----------
@@ -339,11 +670,22 @@ public class PluginUninstallerTests : IDisposable
 
         var result = PluginUninstaller.Uninstall(SampleSlug, new[] { machine }, _pendingFile, delete);
 
-        Assert.Equal(UninstallOutcome.PendingRestart, result.Outcome);
+        Assert.Equal(
+            unauthorizedAccess ? UninstallOutcome.PermissionDenied : UninstallOutcome.PendingRestart,
+            result.Outcome);
         Assert.Equal(0, result.RemovedCount);
         Assert.Equal(1, result.PendingCount);
-        Assert.Equal(PluginUninstaller.PendingRestartMessage, result.Message);
-        Assert.Contains("Feche o Revit", result.Message);
+        if (unauthorizedAccess)
+        {
+            Assert.Contains("administrador", result.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("Feche o Revit", result.Message);
+        }
+        else
+        {
+            Assert.Equal(PluginUninstaller.PendingRestartMessage, result.Message);
+            Assert.Contains("Feche o Revit", result.Message);
+        }
+
         Assert.True(Directory.Exists(bundle));
         Assert.False(File.Exists(Path.Combine(bundle, PackageContentsFileName)));
         Assert.True(File.Exists(Path.Combine(bundle, PluginInventory.ProductFileName)));
@@ -352,6 +694,10 @@ public class PluginUninstallerTests : IDisposable
         var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
         Assert.Equal(SampleSlug, entry.Slug);
         Assert.Equal(bundle, entry.BundlePath);
+        Assert.Equal(
+            unauthorizedAccess ? PendingUninstallReasons.Permission : PendingUninstallReasons.Locked,
+            entry.Reason);
+        Assert.True(entry.ManifestRemoved);
     }
 
     // ---------- Replay of pending removals ----------
@@ -448,45 +794,6 @@ public class PluginUninstallerTests : IDisposable
         var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
         Assert.Equal(SampleSlug, entry.Slug);
         Assert.Equal(bundle, entry.BundlePath);
-    }
-
-    [Fact]
-    public void ReplayPending_PersistentFailure_DiscardsEntryAfterMaxAttempts()
-    {
-        string machine = NewRoot("machine");
-        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
-        SavePending(Pending(SampleSlug, bundle));
-        int deleteCalls = 0;
-        Action<string> delete = _ =>
-        {
-            deleteCalls++;
-            throw new UnauthorizedAccessException("permanent denial");
-        };
-
-        // Attempts below the cap keep the entry and persist the incremented counter.
-        for (int attempt = 1; attempt < PluginUninstaller.MaxReplayAttempts; attempt++)
-        {
-            var interim = PluginUninstaller.ReplayPending(new[] { machine }, _pendingFile, delete);
-
-            Assert.Equal(0, interim.Removed);
-            Assert.Equal(1, interim.StillPending);
-            Assert.Equal(0, interim.Discarded);
-            var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
-            Assert.Equal(SampleSlug, entry.Slug);
-            Assert.Equal(bundle, entry.BundlePath);
-            Assert.Equal(attempt, entry.Attempts);
-            Assert.True(Directory.Exists(bundle));
-        }
-
-        // The attempt that reaches the cap discards the entry and empties the queue.
-        var final = PluginUninstaller.ReplayPending(new[] { machine }, _pendingFile, delete);
-
-        Assert.Equal(0, final.Removed);
-        Assert.Equal(0, final.StillPending);
-        Assert.Equal(1, final.Discarded);
-        Assert.Equal(PluginUninstaller.MaxReplayAttempts, deleteCalls);
-        Assert.False(File.Exists(_pendingFile));
-        Assert.True(Directory.Exists(bundle));
     }
 
     // ---------- The master lease is never part of an uninstall ----------

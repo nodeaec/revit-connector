@@ -35,6 +35,62 @@ internal static class InstalledBundleScanner
     internal static IReadOnlyList<InstalledBundle> Scan() => Scan(DefaultRoots());
 
     /// <summary>
+    /// Scans the <c>*.bundle</c> folders directly under each root and reports whether every root
+    /// and bundle metadata could be read. <see cref="Scan(IEnumerable{string})"/> keeps the old
+    /// list-only contract; the Connector uses the status to avoid treating an unreadable root as
+    /// an empty one when it decides whether every copy was removed.
+    /// </summary>
+    /// <param name="roots">Folders to scan.</param>
+    /// <returns>Every bundle found and whether the scan completed without read failures.</returns>
+    internal static (IReadOnlyList<InstalledBundle> Bundles, bool Completed) ScanWithStatus(IEnumerable<string> roots)
+    {
+        var found = new List<InstalledBundle>();
+        bool completed = true;
+
+        foreach (string root in roots)
+        {
+            string[] bundleDirs;
+            try
+            {
+                PathState state = PathProbe.ObserveDirectory(root);
+                if (state == PathState.Missing)
+                {
+                    continue;
+                }
+
+                if (state == PathState.Unknown)
+                {
+                    completed = false;
+                    ConnectorLog.Write("WARN", $"Não foi possível verificar a pasta de plugins {root}: acesso negado.");
+                    continue;
+                }
+
+                bundleDirs = Directory.GetDirectories(root, "*.bundle");
+            }
+            catch (Exception ex)
+            {
+                completed = false;
+                ConnectorLog.Write("WARN", $"Não foi possível listar {root}: {ex.GetType().Name}.");
+                continue;
+            }
+
+            foreach (string dir in bundleDirs)
+            {
+                var bundle = ReadBundle(dir);
+                if (bundle == null)
+                {
+                    completed = false;
+                    continue;
+                }
+
+                found.Add(bundle);
+            }
+        }
+
+        return (found, completed);
+    }
+
+    /// <summary>
     /// Scans the <c>*.bundle</c> folders directly under each root. A bundle with a valid
     /// product file takes its slug and version from it; otherwise the version comes from
     /// <c>PackageContents.xml</c> and the slug stays <c>null</c>.
@@ -43,36 +99,7 @@ internal static class InstalledBundleScanner
     /// <returns>Every bundle found.</returns>
     internal static IReadOnlyList<InstalledBundle> Scan(IEnumerable<string> roots)
     {
-        var found = new List<InstalledBundle>();
-        foreach (string root in roots)
-        {
-            string[] bundleDirs;
-            try
-            {
-                if (!Directory.Exists(root))
-                {
-                    continue;
-                }
-
-                bundleDirs = Directory.GetDirectories(root, "*.bundle");
-            }
-            catch (Exception ex)
-            {
-                ConnectorLog.Write("WARN", $"Não foi possível listar {root}: {ex.GetType().Name}.");
-                continue;
-            }
-
-            foreach (string dir in bundleDirs)
-            {
-                var bundle = ReadBundle(dir);
-                if (bundle != null)
-                {
-                    found.Add(bundle);
-                }
-            }
-        }
-
-        return found;
+        return ScanWithStatus(roots).Bundles;
     }
 
     private static InstalledBundle? ReadBundle(string dir)
@@ -104,14 +131,21 @@ internal static class InstalledBundleScanner
         }
     }
 
+    /// <summary>Reads optional metadata and lets access failures mark the scan incomplete.</summary>
     private static string? ReadSmallFile(string path)
     {
-        var info = new FileInfo(path);
-        if (!info.Exists || info.Length > MaxMetadataBytes)
+        try
+        {
+            var info = new FileInfo(path);
+            return info.Length <= MaxMetadataBytes ? File.ReadAllText(path) : null;
+        }
+        catch (FileNotFoundException)
         {
             return null;
         }
-
-        return File.ReadAllText(path);
+        catch (DirectoryNotFoundException)
+        {
+            return null;
+        }
     }
 }
