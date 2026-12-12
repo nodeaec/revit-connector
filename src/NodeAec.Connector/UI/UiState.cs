@@ -25,6 +25,9 @@ internal enum LicenseStatusTone
 /// <summary>Tone of one plugin row's status label; the window maps it to UiTheme brushes.</summary>
 internal enum PluginTone
 {
+    /// <summary>Local uninstall pending: the plugin is still present and an action is required.</summary>
+    PendingUninstall,
+
     /// <summary>Blocked: expired, cancelled, suspended, or not granted.</summary>
     Problem,
 
@@ -81,6 +84,9 @@ internal static class UiState
 
     /// <summary>Row status label for an installed plugin absent from a non-authoritative local lease.</summary>
     internal const string PendingSyncRowText = "Licença não sincronizada";
+
+    /// <summary>Row status label for a bundle whose removal is pending (permission or lock).</summary>
+    internal const string PendingUninstallRowText = "Desinstalação pendente";
 
     /// <summary>Status strip text when signed in without a local lease and no sync has succeeded in this session.</summary>
     internal const string PendingSyncNoLeaseStatusText =
@@ -237,6 +243,13 @@ internal static class UiState
         bool sessionExpired = false,
         bool leaseSyncedInSession = true)
     {
+        // A pending local removal is more actionable than any license label: the user must see
+        // it (and the administrator action) even when the catalog or the lease is unavailable.
+        if (row.PendingUninstall != null)
+        {
+            return (PendingUninstallRowText, PluginTone.PendingUninstall);
+        }
+
         if (row.Entitlement == null)
         {
             if (sessionExpired)
@@ -301,7 +314,8 @@ internal static class UiState
         int notOwned = tones.Count(t => t == PluginTone.NotOwned);
         int pendingSync = tones.Count(t => t == PluginTone.PendingSync);
         int sessionExpiredRows = tones.Count(t => t == PluginTone.SessionExpired);
-        int total = tones.Count - notOwned - pendingSync - sessionExpiredRows;
+        int pendingUninstall = tones.Count(t => t == PluginTone.PendingUninstall);
+        int total = tones.Count - notOwned - pendingSync - sessionExpiredRows - pendingUninstall;
         int expiring = tones.Count(t => t == PluginTone.Expiring);
         int blocked = tones.Count(t => t == PluginTone.Problem);
         int usable = total - blocked;
@@ -315,6 +329,7 @@ internal static class UiState
             if (blocked > 0) parts.Add(blocked == 1 ? "1 bloqueado" : $"{blocked} bloqueados");
         }
 
+        if (pendingUninstall > 0) parts.Add(pendingUninstall == 1 ? "1 desinstalação pendente" : $"{pendingUninstall} desinstalações pendentes");
         if (updatesAvailable > 0) parts.Add($"{updatesAvailable} com atualização");
         if (pendingSync > 0) parts.Add(pendingSync == 1 ? "1 aguardando sincronização" : $"{pendingSync} aguardando sincronização");
         if (notOwned > 0) parts.Add(notOwned == 1 ? "1 instalado sem licença" : $"{notOwned} instalados sem licença");

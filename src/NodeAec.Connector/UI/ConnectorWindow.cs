@@ -80,6 +80,9 @@ public class ConnectorWindow : Window
     /// <summary>Bundles installed on this computer; <c>null</c> until the scan on open finishes.</summary>
     private IReadOnlyList<InstalledBundle>? _installed;
 
+    /// <summary>Whether the last inventory scan could read every root and bundle metadata.</summary>
+    private bool _installedScanCompleted = true;
+
     /// <summary>Latest release per plugin slug; a <c>null</c> value means asked and none known.</summary>
     private readonly Dictionary<string, LatestReleaseInfo?> _pluginReleases = new(StringComparer.OrdinalIgnoreCase);
 
@@ -89,8 +92,14 @@ public class ConnectorWindow : Window
     /// <summary>Plugins whose installer was started; their button stays hidden.</summary>
     private readonly HashSet<string> _installsStarted = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>Slugs whose bundles are recorded for removal on the next Revit start.</summary>
-    private readonly HashSet<string> _pendingUninstalls = new(StringComparer.OrdinalIgnoreCase);
+    /// <summary>Pending uninstall entries grouped by product slug.</summary>
+    private readonly Dictionary<string, List<PendingUninstallEntry>> _pendingUninstalls = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Pending entries as last read from disk, including entries without an inventory row.</summary>
+    private IReadOnlyList<PendingUninstallEntry> _pendingEntries = Array.Empty<PendingUninstallEntry>();
+
+    /// <summary>Fixed machine ApplicationPlugins root; the only folder the elevated helper may touch.</summary>
+    private readonly string _machinePluginsRoot = ElevatedBundleRemover.MachineRoot();
 
     private readonly Dictionary<string, TextBlock> _rowDetailBlocks = new(StringComparer.OrdinalIgnoreCase);
     private bool _installBusy;
@@ -743,53 +752,61 @@ public class ConnectorWindow : Window
     private void RenderPluginList()
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        var rows = IsLoggedIn
+        IEnumerable<PluginRow> rows = IsLoggedIn
             ? PluginInventory.Build(_owned, _installed, ConnectorConfig.ProductSlug)
             : Array.Empty<PluginRow>();
 
-        switch (UiState.PluginsBranch(_sessionState, rows.Count))
+        // A pending local removal is authoritative even when the catalog is offline, the
+        // entitlement is gone or the bundle metadata was partially deleted. It stays visible and
+        // actionable instead of disappearing with the product row.
+        rows = PluginInventory.AttachPendingUninstalls(rows, _pendingEntries, ConnectorConfig.ProductSlug);
+        int rowCount = rows.Count();
+
+        // Local pending rows are shown even in the logged-out/expired branches: removing an
+        // installed bundle does not require a session, and hiding the action would recreate the
+        // reported "cannot remove it" state.
+        if (rowCount == 0)
         {
-            case PluginsView.LoggedOut:
-                _rows = Array.Empty<PluginRow>();
-                _txtPluginsSummary.Visibility = Visibility.Collapsed;
-                _pluginFilter.Visibility = Visibility.Collapsed;
-                ShowPluginsMessage(UiState.LoggedOutPluginsText);
-                return;
+            _rows = Array.Empty<PluginRow>();
+            switch (UiState.PluginsBranch(_sessionState, rowCount))
+            {
+                case PluginsView.LoggedOut:
+                    _txtPluginsSummary.Visibility = Visibility.Collapsed;
+                    _pluginFilter.Visibility = Visibility.Collapsed;
+                    ShowPluginsMessage(UiState.LoggedOutPluginsText);
+                    return;
 
-            case PluginsView.SessionExpired:
-                _rows = Array.Empty<PluginRow>();
-                _txtPluginsSummary.Visibility = Visibility.Collapsed;
-                _pluginFilter.Visibility = Visibility.Collapsed;
-                ShowPluginsMessage(UiState.SessionExpiredPluginsText);
-                return;
+                case PluginsView.SessionExpired:
+                    _txtPluginsSummary.Visibility = Visibility.Collapsed;
+                    _pluginFilter.Visibility = Visibility.Collapsed;
+                    ShowPluginsMessage(UiState.SessionExpiredPluginsText);
+                    return;
 
-            case PluginsView.Empty:
-                _rows = Array.Empty<PluginRow>();
-                _txtPluginsSummary.Visibility = Visibility.Collapsed;
-                _pluginFilter.Visibility = Visibility.Collapsed;
-                ShowPluginsMessage(UiState.NoPluginsText);
-                return;
-
-            default:
-                bool sessionExpired = _sessionState == SessionState.Expired;
-                bool leaseSyncedInSession = !IsLoggedIn || SessionSyncState.HasSyncedInSession;
-                _rows = UiState.PluginsAttentionFirst(rows, now, sessionExpired, leaseSyncedInSession);
-                _txtPluginsSummary.Text = UiState.PluginsSummary(
-                    _rows,
-                    now,
-                    PluginInventory.UpdatesAvailable(_rows, _pluginReleases),
-                    sessionExpired,
-                    leaseSyncedInSession);
-                _txtPluginsSummary.Visibility = Visibility.Visible;
-                _pluginFilter.Visibility = _rows.Count >= UiState.FilterThreshold ? Visibility.Visible : Visibility.Collapsed;
-                if (_pluginFilter.Visibility != Visibility.Visible)
-                {
-                    _txtPluginFilter.Text = string.Empty;
-                }
-
-                RenderPluginRows();
-                return;
+                default:
+                    _txtPluginsSummary.Visibility = Visibility.Collapsed;
+                    _pluginFilter.Visibility = Visibility.Collapsed;
+                    ShowPluginsMessage(UiState.NoPluginsText);
+                    return;
+            }
         }
+
+        bool sessionExpired = _sessionState == SessionState.Expired;
+        bool leaseSyncedInSession = !IsLoggedIn || SessionSyncState.HasSyncedInSession;
+        _rows = UiState.PluginsAttentionFirst(rows, now, sessionExpired, leaseSyncedInSession);
+        _txtPluginsSummary.Text = UiState.PluginsSummary(
+            _rows,
+            now,
+            PluginInventory.UpdatesAvailable(_rows, _pluginReleases),
+            sessionExpired,
+            leaseSyncedInSession);
+        _txtPluginsSummary.Visibility = Visibility.Visible;
+        _pluginFilter.Visibility = _rows.Count >= UiState.FilterThreshold ? Visibility.Visible : Visibility.Collapsed;
+        if (_pluginFilter.Visibility != Visibility.Visible)
+        {
+            _txtPluginFilter.Text = string.Empty;
+        }
+
+        RenderPluginRows();
     }
 
     /// <summary>Rebuilds the row elements from <see cref="_rows"/> and the filter text.</summary>
@@ -841,6 +858,7 @@ public class ConnectorWindow : Window
             PluginTone.Expiring => (UiTheme.WarningSoft, UiTheme.Warning),
             PluginTone.PendingSync => (UiTheme.WarningSoft, UiTheme.Warning),
             PluginTone.SessionExpired => (UiTheme.WarningSoft, UiTheme.Warning),
+            PluginTone.PendingUninstall => (UiTheme.WarningSoft, UiTheme.Warning),
             PluginTone.NotOwned => (UiTheme.SoftBackground, UiTheme.TextSecondary),
             _ => (UiTheme.DangerSoft, UiTheme.Danger),
         };
@@ -851,9 +869,11 @@ public class ConnectorWindow : Window
             action = PluginAction.None;
         }
 
-        // A bundle already recorded for removal on the next start is not installed anymore:
-        // no action is offered and no second removal is scheduled.
-        bool isPendingUninstall = _pendingUninstalls.Contains(item.Slug);
+        // A bundle already recorded for removal is not managed by "Desinstalar" anymore: the row
+        // explains why it remains and, when allowed, offers the explicit administrator action.
+        bool isPendingUninstall = _pendingUninstalls.TryGetValue(item.Slug, out var pendingForSlug) &&
+                                  pendingForSlug != null &&
+                                  pendingForSlug.Count > 0;
         if (isPendingUninstall)
         {
             action = PluginAction.None;
@@ -862,6 +882,11 @@ public class ConnectorWindow : Window
         bool canUninstall = PluginInventory.CanUninstall(item) &&
                             !_installsStarted.Contains(item.Slug) &&
                             !isPendingUninstall;
+
+        PendingUninstallEntry? elevationCandidate = isPendingUninstall
+            ? pendingForSlug!.FirstOrDefault(entry => ElevatedBundleRemover.CanElevate(entry, _machinePluginsRoot))
+            : null;
+        bool canElevate = elevationCandidate != null;
 
         var row = new Grid { MinHeight = PluginRowHeight, Margin = new Thickness(0, 6, 0, 6) };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -917,7 +942,7 @@ public class ConnectorWindow : Window
         // status survived in this window.
         bool hasStatus = _installStatus.TryGetValue(item.Slug, out var status);
         string detailText = isPendingUninstall
-            ? PluginUninstaller.PendingRestartMessage
+            ? PendingUninstallMessages.Describe(pendingForSlug, canElevate)
             : hasStatus ? status.Text : detail;
         Color detailColor = isPendingUninstall || (hasStatus && status.IsError)
             ? UiTheme.Warning
@@ -937,7 +962,7 @@ public class ConnectorWindow : Window
         row.Children.Add(detailBlock);
         _rowDetailBlocks[item.Slug] = detailBlock;
 
-        if (action != PluginAction.None || canUninstall)
+        if (action != PluginAction.None || canUninstall || canElevate)
         {
             var buttons = new StackPanel
             {
@@ -972,6 +997,22 @@ public class ConnectorWindow : Window
                 buttons.Children.Add(btnUninstall);
             }
 
+            if (canElevate)
+            {
+                var btnElevate = CreateSecondaryButton("Remover como administrador");
+                btnElevate.Foreground = UiTheme.Brush(UiTheme.Danger);
+                btnElevate.FontSize = 11;
+                btnElevate.Padding = new Thickness(10, 3, 10, 3);
+                btnElevate.Margin = action != PluginAction.None || canUninstall
+                    ? new Thickness(6, 0, 0, 0)
+                    : new Thickness(0);
+                btnElevate.IsEnabled = !_installBusy;
+                btnElevate.Click += async (s, e) => await WindowHandlerGuard.RunAsync(
+                    () => HandleElevatedRemoveAsync(item),
+                    ReportHandlerError);
+                buttons.Children.Add(btnElevate);
+            }
+
             row.Children.Add(buttons);
         }
 
@@ -992,40 +1033,95 @@ public class ConnectorWindow : Window
         !_pluginReleases.ContainsKey(row.Slug);
 
     /// <summary>
-    /// Reads the installed bundles and the pending uninstalls (off the UI thread), redraws the
-    /// list with each plugin's install state, then asks the platform for the latest release of
-    /// the owned ones.
+    /// Reads the installed bundles and reconciles the pending file (off the UI thread), redraws
+    /// the list with each plugin's install state, then asks the platform for the latest release of
+    /// the owned ones. Entries whose folder is observed missing are pruned here, so a successful
+    /// removal (including one done by another session) stops showing as pending.
     /// </summary>
     private async Task RefreshPluginInventoryAsync()
     {
-        var (bundles, pendingSlugs) = await Task.Run(() =>
+        var (bundles, pendingEntries, scanCompleted) = await Task.Run(() =>
         {
             string pendingFilePath = PendingUninstallStore.DefaultFilePath();
+            var scan = InstalledBundleScanner.ScanWithStatus(InstalledBundleScanner.DefaultRoots());
             return (
-                Bundles: InstalledBundleScanner.Scan(),
-                PendingSlugs: PendingUninstallStore.Load(pendingFilePath)
-                    .Select(entry => entry.Slug)
-                    .Where(slug => !string.IsNullOrWhiteSpace(slug))
-                    .ToList());
+                Bundles: scan.Bundles,
+                Pending: PendingUninstallStore.Reconcile(pendingFilePath),
+                Completed: scan.Completed);
         }).ConfigureAwait(true);
 
         _installed = bundles;
-
-        // The file is the source of truth: an entry replayed on this start is already gone,
-        // so a slug no longer listed here must lose its "pending" state.
-        _pendingUninstalls.Clear();
-        foreach (string slug in pendingSlugs)
-        {
-            _pendingUninstalls.Add(slug);
-            if (!_installStatus.ContainsKey(slug))
-            {
-                // Uninstalled from another machine/session: explain the remaining step.
-                _installStatus[slug] = (PluginUninstaller.PendingRestartMessage, true);
-            }
-        }
+        _installedScanCompleted = scanCompleted;
+        SetPendingEntries(pendingEntries);
 
         RenderPluginList();
         await FetchPluginReleasesAsync().ConfigureAwait(true);
+    }
+
+    /// <summary>
+    /// Whether another copy or pending entry of <paramref name="slug"/> may still be present.
+    /// An incomplete scan counts as "may still be present": an unreadable root or bundle metadata
+    /// is never treated as proof that the product is gone.
+    /// </summary>
+    /// <param name="slug">Product slug.</param>
+    /// <returns><c>true</c> when product-level success cannot be announced.</returns>
+    private bool HasRemainingCopy(string slug)
+    {
+        return PluginInventory.HasRemainingCopy(
+            _installed,
+            _pendingEntries,
+            slug,
+            _installedScanCompleted);
+    }
+
+    /// <summary>
+    /// Replaces the in-memory pending snapshot and its per-slug index. The file stays the source
+    /// of truth for the next start; the snapshot also carries entries whose save failed so the
+    /// administrator action is still offered in this session.
+    /// </summary>
+    private void SetPendingEntries(IReadOnlyList<PendingUninstallEntry> entries)
+    {
+        _pendingEntries = entries ?? Array.Empty<PendingUninstallEntry>();
+        _pendingUninstalls.Clear();
+        foreach (var entry in _pendingEntries)
+        {
+            if (entry == null || string.IsNullOrWhiteSpace(entry.Slug))
+            {
+                continue;
+            }
+
+            if (!_pendingUninstalls.TryGetValue(entry.Slug, out var list))
+            {
+                list = new List<PendingUninstallEntry>();
+                _pendingUninstalls[entry.Slug] = list;
+            }
+
+            list.Add(entry);
+        }
+    }
+
+    /// <summary>
+    /// Persists the observed outcome of an administrator attempt for one pending entry and keeps
+    /// the in-memory copy in sync. The queue write runs off the WPF thread, serialized by the
+    /// store with startup replay and other writers.
+    /// </summary>
+    private async Task UpdatePendingEntryAsync(
+        PendingUninstallEntry entry,
+        string reason,
+        bool manifestRemoved)
+    {
+        entry.Reason = reason;
+        entry.ManifestRemoved = entry.ManifestRemoved || manifestRemoved;
+        entry.Attempts = entry.Attempts == int.MaxValue ? int.MaxValue : entry.Attempts + 1;
+
+        string filePath = PendingUninstallStore.DefaultFilePath();
+        bool saved = await Task.Run(() => PendingUninstallStore.Update(filePath, entry)).ConfigureAwait(true);
+        if (!saved)
+        {
+            SetFeedback("A remoção pendente não pôde ser atualizada no disco.", UiTheme.Warning);
+        }
+
+        SetPendingEntries(_pendingEntries);
     }
 
     /// <summary>
@@ -1205,14 +1301,26 @@ public class ConnectorWindow : Window
             {
                 case UninstallOutcome.Removed:
                     _installStatus.Remove(row.Slug);
-                    _pendingUninstalls.Remove(row.Slug);
-                    SetFeedback($"{row.Name} desinstalado deste computador.", UiTheme.Good);
                     await RefreshPluginInventoryAsync().ConfigureAwait(true);
+                    if (HasRemainingCopy(row.Slug))
+                    {
+                        SetFeedback(
+                            _installedScanCompleted
+                                ? PendingUninstallMessages.CopyRemovedStillPending
+                                : PendingUninstallMessages.CannotConfirmAllCopies,
+                            UiTheme.Warning);
+                    }
+                    else
+                    {
+                        SetFeedback($"{row.Name} desinstalado deste computador.", UiTheme.Good);
+                    }
+
                     break;
 
+                case UninstallOutcome.PermissionDenied:
                 case UninstallOutcome.PendingRestart:
-                    _pendingUninstalls.Add(row.Slug);
-                    Report(result.Message, true);
+                    await RefreshPendingStateAsync(result.PendingEntries).ConfigureAwait(true);
+                    SetFeedback(result.Message, UiTheme.Warning);
                     RenderPluginRows();
                     break;
 
@@ -1222,13 +1330,175 @@ public class ConnectorWindow : Window
                     break;
 
                 default:
-                    Report(result.Message, true);
+                    if (result.PendingEntries.Count > 0)
+                    {
+                        await RefreshPendingStateAsync(result.PendingEntries).ConfigureAwait(true);
+                    }
+
+                    SetFeedback(result.Message, UiTheme.Warning);
+                    RenderPluginRows();
                     break;
             }
         }
         finally
         {
             SetInstallBusy(false);
+        }
+    }
+
+    /// <summary>
+    /// Re-reads the pending file without scanning the bundles again, merges entries that exist
+    /// only in memory (a pending-file write failed), and redraws the list. The merge keeps the
+    /// administrator action visible for the current session.
+    /// </summary>
+    /// <param name="fallback">Entries returned by an operation that must not disappear.</param>
+    private async Task RefreshPendingStateAsync(IReadOnlyList<PendingUninstallEntry>? fallback = null)
+    {
+        var entries = await Task.Run(() =>
+            PendingUninstallStore.Reconcile(PendingUninstallStore.DefaultFilePath())).ConfigureAwait(true);
+
+        var merged = new List<PendingUninstallEntry>(entries);
+        if (fallback != null)
+        {
+            foreach (var candidate in fallback)
+            {
+                if (candidate == null ||
+                    string.IsNullOrWhiteSpace(candidate.Slug) ||
+                    string.IsNullOrWhiteSpace(candidate.BundlePath))
+                {
+                    continue;
+                }
+
+                bool present = merged.Any(entry =>
+                    string.Equals(entry.Slug, candidate.Slug, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(entry.BundlePath, candidate.BundlePath, StringComparison.OrdinalIgnoreCase));
+                if (!present)
+                {
+                    merged.Add(candidate);
+                }
+            }
+        }
+
+        SetPendingEntries(merged);
+        RenderPluginList();
+    }
+
+    /// <summary>
+    /// Handles the explicit "Remover como administrador" action: confirms what Windows will ask,
+    /// starts the elevated helper for exactly one validated machine bundle, and persists the
+    /// observed outcome. A UAC cancellation changes nothing. The Connector process (and Revit)
+    /// stays non-elevated; only the fixed PowerShell helper runs elevated, and the bundle is never
+    /// replayed with elevation.
+    /// </summary>
+    /// <param name="row">Row whose pending bundle is retried.</param>
+    private async Task HandleElevatedRemoveAsync(PluginRow row)
+    {
+        if (_installBusy)
+        {
+            SetFeedback("Aguarde a operação em andamento terminar.", UiTheme.Warning);
+            return;
+        }
+
+        var candidates = (_pendingUninstalls.TryGetValue(row.Slug, out var entries) ? entries : new List<PendingUninstallEntry>())
+            .Where(entry => ElevatedBundleRemover.CanElevate(entry, _machinePluginsRoot))
+            .ToList();
+        PendingUninstallEntry? entry = candidates.FirstOrDefault();
+        if (entry == null)
+        {
+            SetFeedback("A remoção como administrador não está disponível para este plugin.", UiTheme.Warning);
+            return;
+        }
+
+        var confirm = MessageBox.Show(
+            this,
+            $"O Windows vai pedir permissão de administrador para remover a pasta de {row.Name}.\n\n" +
+            "O Revit continuará aberto. Nenhuma outra pasta será alterada. Continuar?",
+            "Remover como administrador",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        SetInstallBusy(true);
+        try
+        {
+            SetFeedback("Solicitando permissão de administrador...", UiTheme.Primary);
+            var result = await Task.Run(() =>
+                ElevatedBundleRemover.Remove(entry.BundlePath, entry.Slug, _machinePluginsRoot)).ConfigureAwait(true);
+
+            string filePath = PendingUninstallStore.DefaultFilePath();
+            switch (result.Outcome)
+            {
+                case ElevatedRemovalOutcome.Removed:
+                    bool removedFromQueue = await Task.Run(() =>
+                        PendingUninstallStore.Remove(filePath, entry.Slug, entry.BundlePath)).ConfigureAwait(true);
+                    if (!removedFromQueue)
+                    {
+                        Diagnostics.ConnectorLog.Write(
+                            "WARN",
+                            $"Não foi possível limpar a pendência de {row.Slug} após a remoção elevada.");
+                    }
+
+                    await RefreshPluginInventoryAsync().ConfigureAwait(true);
+                    if (HasRemainingCopy(row.Slug))
+                    {
+                        SetFeedback(
+                            _installedScanCompleted
+                                ? PendingUninstallMessages.CopyRemovedStillPending
+                                : PendingUninstallMessages.CannotConfirmAllCopies,
+                            UiTheme.Warning);
+                        RenderPluginList();
+                    }
+                    else
+                    {
+                        _installStatus.Remove(row.Slug);
+                        SetFeedback($"{row.Name} desinstalado deste computador.", UiTheme.Good);
+                    }
+
+                    break;
+
+                case ElevatedRemovalOutcome.Disabled:
+                    await UpdatePendingEntryAsync(entry, ReasonForBlock(result.BlockReason), manifestRemoved: true).ConfigureAwait(true);
+                    SetFeedback(PendingUninstallMessages.MachineResidual, UiTheme.Warning);
+                    RenderPluginList();
+                    break;
+
+                case ElevatedRemovalOutcome.Blocked:
+                    bool manifestRemoved =
+                        PathProbe.ObserveFile(Path.Combine(entry.BundlePath, "PackageContents.xml")) == PathState.Missing;
+                    await UpdatePendingEntryAsync(entry, ReasonForBlock(result.BlockReason), manifestRemoved).ConfigureAwait(true);
+                    SetFeedback(PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, elevationAvailable: true), UiTheme.Warning);
+                    RenderPluginList();
+                    break;
+
+                case ElevatedRemovalOutcome.Cancelled:
+                    SetFeedback("A remoção como administrador foi cancelada. Nenhuma alteração foi feita.", UiTheme.Warning);
+                    break;
+
+                default:
+                    SetFeedback("Não foi possível remover o plugin como administrador. Tente novamente mais tarde.", UiTheme.Warning);
+                    break;
+            }
+        }
+        finally
+        {
+            SetInstallBusy(false);
+        }
+    }
+
+    /// <summary>Maps the helper's blocker to the persisted pending reason.</summary>
+    private static string ReasonForBlock(ElevatedRemovalBlockReason reason)
+    {
+        switch (reason)
+        {
+            case ElevatedRemovalBlockReason.PermissionDenied:
+                return PendingUninstallReasons.Permission;
+            case ElevatedRemovalBlockReason.Locked:
+                return PendingUninstallReasons.Locked;
+            default:
+                return PendingUninstallReasons.Unknown;
         }
     }
 

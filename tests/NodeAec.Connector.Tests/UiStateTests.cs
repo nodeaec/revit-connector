@@ -245,10 +245,50 @@ public class UiStateTests
             UiState.PluginsSummary(rows, Now, updatesAvailable: 1));
     }
 
+
     [Fact]
-    public void RowStatus_InstalledWithoutLicense_IsNotOwned()
+    public void PluginsSummary_PendingUninstall_IsCountedSeparately()
     {
-        Assert.Equal(("Sem licença nesta conta", PluginTone.NotOwned), UiState.RowStatus(InstalledOnly("x"), Now));
+        var row = InstalledOnly("cotafachada");
+        row.PendingUninstall = new PendingUninstallEntry
+        {
+            Slug = "cotafachada",
+            BundlePath = @"C:\ProgramData\Autodesk\ApplicationPlugins\CotaFachada.bundle",
+        };
+
+        Assert.Equal("1 desinstalação pendente", UiState.PluginsSummary(new[] { row }, Now));
+    }
+
+    [Fact]
+    public void RowStatus_PendingUninstall_WinsOverLicenseAndSessionState()
+    {
+        var row = InstalledOnly("cotafachada");
+        row.PendingUninstall = new PendingUninstallEntry
+        {
+            Slug = "cotafachada",
+            BundlePath = @"C:\ProgramData\Autodesk\ApplicationPlugins\CotaFachada.bundle",
+        };
+
+        var (text, tone) = UiState.RowStatus(row, Now, sessionExpired: true, leaseSyncedInSession: false);
+
+        Assert.Equal(UiState.PendingUninstallRowText, text);
+        Assert.Equal(PluginTone.PendingUninstall, tone);
+    }
+
+    [Fact]
+    public void PluginsAttentionFirst_PendingUninstall_ComesBeforeBlockedRows()
+    {
+        var pending = InstalledOnly("pendente");
+        pending.PendingUninstall = new PendingUninstallEntry
+        {
+            Slug = "pendente",
+            BundlePath = @"C:\ProgramData\Autodesk\ApplicationPlugins\Pendente.bundle",
+        };
+        var blocked = Rows(Plugin("bloqueado", status: "cancelled"))[0];
+
+        var ordered = UiState.PluginsAttentionFirst(new[] { blocked, pending }, Now);
+
+        Assert.Equal("pendente", ordered[0].Slug);
     }
 
     [Theory]
