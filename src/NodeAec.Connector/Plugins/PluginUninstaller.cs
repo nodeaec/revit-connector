@@ -371,8 +371,13 @@ internal static class PendingUninstallStore
     /// <summary>File name in the Connector base directory.</summary>
     internal const string FileName = "pending-uninstalls.json";
 
-    /// <summary>Maximum time to wait for another Connector process holding the queue lock file.</summary>
-    private const int CrossProcessLockTimeoutMs = 5000;
+    /// <summary>Default maximum time to wait for another Connector process holding the queue lock file.</summary>
+    private const int DefaultCrossProcessLockTimeoutMs = 5000;
+
+    /// <summary>
+    /// Optional per-async-flow override for the cross-process lock wait timeout (test seam).
+    /// </summary>
+    internal static readonly AsyncLocal<int?> CrossProcessLockTimeoutMsOverride = new();
 
     /// <summary>Indented JSON with fixed property names, readable by support without tooling.</summary>
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -391,12 +396,22 @@ internal static class PendingUninstallStore
     /// Acquires an exclusive companion lock file (<c>.lock</c>) next to <paramref name="filePath"/>
     /// so concurrent Revit processes serialize read-modify-write transactions on the queue.
     /// Always called inside <see cref="SyncRoot"/>.
+    /// <para>
+    /// Fails closed (returns <c>false</c>) on lock contention timeout or I/O errors so callers never
+    /// read or write without cross-process mutual exclusion. Falls back to <see cref="NoOpScope"/>
+    /// only when the lock file cannot exist in a read-only directory (permission denied) or when
+    /// the parent directory does not exist for a read-only call.
+    /// </para>
     /// </summary>
-    private static IDisposable AcquireCrossProcessLock(string? filePath, bool createParentDirectory)
+    private static bool TryAcquireCrossProcessLock(
+        string? filePath,
+        bool createParentDirectory,
+        out IDisposable? fileLock)
     {
         if (string.IsNullOrWhiteSpace(filePath))
         {
-            return NoOpScope.Instance;
+            fileLock = NoOpScope.Instance;
+            return true;
         }
 
         string lockPath;
@@ -406,14 +421,16 @@ internal static class PendingUninstallStore
             string? dir = Path.GetDirectoryName(full);
             if (string.IsNullOrEmpty(dir))
             {
-                return NoOpScope.Instance;
+                fileLock = NoOpScope.Instance;
+                return true;
             }
 
             if (!Directory.Exists(dir))
             {
                 if (!createParentDirectory)
                 {
-                    return NoOpScope.Instance;
+                    fileLock = NoOpScope.Instance;
+                    return true;
                 }
 
                 Directory.CreateDirectory(dir);
@@ -421,29 +438,63 @@ internal static class PendingUninstallStore
 
             lockPath = full + ".lock";
         }
-        catch
+        catch (UnauthorizedAccessException)
         {
-            return NoOpScope.Instance;
+            fileLock = NoOpScope.Instance;
+            return true;
+        }
+        catch (System.Security.SecurityException)
+        {
+            fileLock = NoOpScope.Instance;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ConnectorLog.Write("WARN", $"Não foi possível preparar o bloqueio da fila de desinstalações pendentes: {ex.GetType().Name}.");
+            fileLock = null;
+            return false;
         }
 
-        var deadline = DateTime.UtcNow.AddMilliseconds(CrossProcessLockTimeoutMs);
+        int timeoutMs = Math.Max(0, CrossProcessLockTimeoutMsOverride.Value ?? DefaultCrossProcessLockTimeoutMs);
+        var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
         int delayMs = 10;
         while (true)
         {
             try
             {
-                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                fileLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                return true;
             }
             catch (IOException) when (DateTime.UtcNow < deadline)
             {
                 Thread.Sleep(delayMs);
                 delayMs = Math.Min(delayMs * 2, 50);
             }
-            catch
+            catch (IOException)
             {
-                // If the lock file cannot be created (e.g. read-only directory), proceed under SyncRoot
-                // and let the actual queue read/write report its own error.
-                return NoOpScope.Instance;
+                // Lock contention timed out (or another I/O error prevented exclusive access):
+                // fail closed instead of proceeding without cross-process mutual exclusion.
+                ConnectorLog.Write("WARN", "Tempo limite esgotado ao aguardar o bloqueio da fila de desinstalações pendentes.");
+                fileLock = null;
+                return false;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Read-only directory where the lock file cannot be created: proceed under SyncRoot
+                // so read-only calls can still inspect the queue and write calls report their own error.
+                fileLock = NoOpScope.Instance;
+                return true;
+            }
+            catch (System.Security.SecurityException)
+            {
+                fileLock = NoOpScope.Instance;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                ConnectorLog.Write("WARN", $"Erro inesperado ao adquirir o bloqueio da fila de desinstalações pendentes: {ex.GetType().Name}.");
+                fileLock = null;
+                return false;
             }
         }
     }
@@ -474,8 +525,17 @@ internal static class PendingUninstallStore
     {
         lock (SyncRoot)
         {
-            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: false);
-            return TryLoadUnlocked(filePath, out status, out entries);
+            if (!TryAcquireCrossProcessLock(filePath, createParentDirectory: false, out IDisposable? fileLock))
+            {
+                status = PendingUninstallLoadStatus.Failed;
+                entries = Array.Empty<PendingUninstallEntry>();
+                return false;
+            }
+
+            using (fileLock)
+            {
+                return TryLoadUnlocked(filePath, out status, out entries);
+            }
         }
     }
 
@@ -518,35 +578,42 @@ internal static class PendingUninstallStore
         Func<string, PathState> probe = observeDirectory ?? PathProbe.ObserveDirectory;
         lock (SyncRoot)
         {
-            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: false);
-            if (!TryLoadUnlocked(filePath, out PendingUninstallLoadStatus status, out var entries))
+            if (!TryAcquireCrossProcessLock(filePath, createParentDirectory: false, out IDisposable? fileLock))
             {
                 return (Array.Empty<PendingUninstallEntry>(), false);
             }
 
-            if (status == PendingUninstallLoadStatus.Missing || entries.Count == 0)
+            using (fileLock)
             {
-                return (entries, true);
-            }
-
-            var kept = new List<PendingUninstallEntry>(entries.Count);
-            foreach (var entry in entries)
-            {
-                if (probe(entry.BundlePath) == PathState.Missing)
+                if (!TryLoadUnlocked(filePath, out PendingUninstallLoadStatus status, out var entries))
                 {
-                    ConnectorLog.Write("INFO", $"Desinstalação pendente resolvida (pasta ausente): {SafeName(entry.BundlePath)}.");
-                    continue;
+                    return (Array.Empty<PendingUninstallEntry>(), false);
                 }
 
-                kept.Add(entry);
-            }
+                if (status == PendingUninstallLoadStatus.Missing || entries.Count == 0)
+                {
+                    return (entries, true);
+                }
 
-            if (kept.Count != entries.Count && !SaveUnlocked(filePath, kept))
-            {
-                ConnectorLog.Write("ERROR", "Não foi possível atualizar o arquivo de desinstalações pendentes.");
-            }
+                var kept = new List<PendingUninstallEntry>(entries.Count);
+                foreach (var entry in entries)
+                {
+                    if (probe(entry.BundlePath) == PathState.Missing)
+                    {
+                        ConnectorLog.Write("INFO", $"Desinstalação pendente resolvida (pasta ausente): {SafeName(entry.BundlePath)}.");
+                        continue;
+                    }
 
-            return (kept, true);
+                    kept.Add(entry);
+                }
+
+                if (kept.Count != entries.Count && !SaveUnlocked(filePath, kept))
+                {
+                    ConnectorLog.Write("ERROR", "Não foi possível atualizar o arquivo de desinstalações pendentes.");
+                }
+
+                return (kept, true);
+            }
         }
     }
 
@@ -562,8 +629,15 @@ internal static class PendingUninstallStore
     {
         lock (SyncRoot)
         {
-            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: true);
-            return SaveUnlocked(filePath, entries);
+            if (!TryAcquireCrossProcessLock(filePath, createParentDirectory: true, out IDisposable? fileLock))
+            {
+                return false;
+            }
+
+            using (fileLock)
+            {
+                return SaveUnlocked(filePath, entries);
+            }
         }
     }
 
@@ -580,57 +654,64 @@ internal static class PendingUninstallStore
     {
         lock (SyncRoot)
         {
-            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: true);
-            if (entries == null)
+            if (!TryAcquireCrossProcessLock(filePath, createParentDirectory: true, out IDisposable? fileLock))
             {
                 return false;
             }
 
-            if (!TryLoadUnlocked(filePath, out _, out var existingEntries))
+            using (fileLock)
             {
-                ConnectorLog.Write("ERROR", "Fila de desinstalações pendentes ilegível; novas entradas não sobrescreverão o arquivo existente.");
-                return false;
+                if (entries == null)
+                {
+                    return false;
+                }
+
+                if (!TryLoadUnlocked(filePath, out _, out var existingEntries))
+                {
+                    ConnectorLog.Write("ERROR", "Fila de desinstalações pendentes ilegível; novas entradas não sobrescreverão o arquivo existente.");
+                    return false;
+                }
+
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var merged = new List<PendingUninstallEntry>();
+
+                foreach (var existing in existingEntries)
+                {
+                    if (seen.Add(Key(existing)))
+                    {
+                        merged.Add(existing);
+                    }
+                }
+
+                foreach (var entry in entries)
+                {
+                    if (entry == null ||
+                        string.IsNullOrWhiteSpace(entry.Slug) ||
+                        string.IsNullOrWhiteSpace(entry.BundlePath))
+                    {
+                        continue;
+                    }
+
+                    string key = Key(entry);
+                    if (seen.Add(key))
+                    {
+                        merged.Add(entry);
+                        continue;
+                    }
+
+                    // A re-request for an already pending bundle keeps the original time and diagnostic
+                    // counter but adopts the freshest reason/manifest observation.
+                    var current = merged.FirstOrDefault(existing =>
+                        string.Equals(Key(existing), key, StringComparison.OrdinalIgnoreCase));
+                    if (current != null)
+                    {
+                        current.Reason = entry.Reason ?? current.Reason;
+                        current.ManifestRemoved = current.ManifestRemoved || entry.ManifestRemoved;
+                    }
+                }
+
+                return SaveUnlocked(filePath, merged);
             }
-
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var merged = new List<PendingUninstallEntry>();
-
-            foreach (var existing in existingEntries)
-            {
-                if (seen.Add(Key(existing)))
-                {
-                    merged.Add(existing);
-                }
-            }
-
-            foreach (var entry in entries)
-            {
-                if (entry == null ||
-                    string.IsNullOrWhiteSpace(entry.Slug) ||
-                    string.IsNullOrWhiteSpace(entry.BundlePath))
-                {
-                    continue;
-                }
-
-                string key = Key(entry);
-                if (seen.Add(key))
-                {
-                    merged.Add(entry);
-                    continue;
-                }
-
-                // A re-request for an already pending bundle keeps the original time and diagnostic
-                // counter but adopts the freshest reason/manifest observation.
-                var current = merged.FirstOrDefault(existing =>
-                    string.Equals(Key(existing), key, StringComparison.OrdinalIgnoreCase));
-                if (current != null)
-                {
-                    current.Reason = entry.Reason ?? current.Reason;
-                    current.ManifestRemoved = current.ManifestRemoved || entry.ManifestRemoved;
-                }
-            }
-
-            return SaveUnlocked(filePath, merged);
         }
     }
 
@@ -643,17 +724,24 @@ internal static class PendingUninstallStore
     {
         lock (SyncRoot)
         {
-            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: false);
-            if (!TryLoadUnlocked(filePath, out _, out var entries))
+            if (!TryAcquireCrossProcessLock(filePath, createParentDirectory: false, out IDisposable? fileLock))
             {
                 return false;
             }
 
-            var kept = entries
-                .Where(entry => !string.Equals(entry.Slug, slug, StringComparison.OrdinalIgnoreCase) ||
-                                !string.Equals(entry.BundlePath, bundlePath, StringComparison.OrdinalIgnoreCase))
-                .ToList();
-            return kept.Count == entries.Count || SaveUnlocked(filePath, kept);
+            using (fileLock)
+            {
+                if (!TryLoadUnlocked(filePath, out _, out var entries))
+                {
+                    return false;
+                }
+
+                var kept = entries
+                    .Where(entry => !string.Equals(entry.Slug, slug, StringComparison.OrdinalIgnoreCase) ||
+                                    !string.Equals(entry.BundlePath, bundlePath, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+                return kept.Count == entries.Count || SaveUnlocked(filePath, kept);
+            }
         }
     }
 
@@ -671,41 +759,48 @@ internal static class PendingUninstallStore
     {
         lock (SyncRoot)
         {
-            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: addIfMissing);
-            if (updated == null)
+            if (!TryAcquireCrossProcessLock(filePath, createParentDirectory: addIfMissing, out IDisposable? fileLock))
             {
                 return false;
             }
 
-            if (!TryLoadUnlocked(filePath, out _, out var existingEntries))
+            using (fileLock)
             {
-                return false;
-            }
-
-            var entries = existingEntries.ToList();
-            bool found = false;
-            for (int i = 0; i < entries.Count; i++)
-            {
-                if (string.Equals(entries[i].Slug, updated.Slug, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(entries[i].BundlePath, updated.BundlePath, StringComparison.OrdinalIgnoreCase))
+                if (updated == null)
                 {
-                    entries[i] = updated;
-                    found = true;
-                    break;
-                }
-            }
-
-            if (!found)
-            {
-                if (!addIfMissing || PathProbe.ObserveDirectory(updated.BundlePath) == PathState.Missing)
-                {
-                    return true;
+                    return false;
                 }
 
-                entries.Add(updated);
-            }
+                if (!TryLoadUnlocked(filePath, out _, out var existingEntries))
+                {
+                    return false;
+                }
 
-            return SaveUnlocked(filePath, entries);
+                var entries = existingEntries.ToList();
+                bool found = false;
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    if (string.Equals(entries[i].Slug, updated.Slug, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(entries[i].BundlePath, updated.BundlePath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        entries[i] = updated;
+                        found = true;
+                        break;
+                    }
+                }
+
+                if (!found)
+                {
+                    if (!addIfMissing || PathProbe.ObserveDirectory(updated.BundlePath) == PathState.Missing)
+                    {
+                        return true;
+                    }
+
+                    entries.Add(updated);
+                }
+
+                return SaveUnlocked(filePath, entries);
+            }
         }
     }
 
@@ -725,45 +820,52 @@ internal static class PendingUninstallStore
         remainingCount = 0;
         lock (SyncRoot)
         {
-            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: false);
-            if (!TryLoadUnlocked(filePath, out PendingUninstallLoadStatus status, out var currentEntries))
+            if (!TryAcquireCrossProcessLock(filePath, createParentDirectory: false, out IDisposable? fileLock))
             {
                 return false;
             }
 
-            if (status == PendingUninstallLoadStatus.Missing && currentEntries.Count == 0)
+            using (fileLock)
             {
-                return true;
+                if (!TryLoadUnlocked(filePath, out PendingUninstallLoadStatus status, out var currentEntries))
+                {
+                    return false;
+                }
+
+                if (status == PendingUninstallLoadStatus.Missing && currentEntries.Count == 0)
+                {
+                    return true;
+                }
+
+                var merged = new List<PendingUninstallEntry>(currentEntries.Count);
+                foreach (var current in currentEntries)
+                {
+                    string key = Key(current);
+                    if (!outcomes.TryGetValue(key, out var outcome))
+                    {
+                        // Added by another process while this replay was walking bundles: keep it.
+                        merged.Add(current);
+                        continue;
+                    }
+
+                    if (outcome.Drop)
+                    {
+                        continue;
+                    }
+
+                    if (outcome.Updated != null)
+                    {
+                        merged.Add(outcome.Updated);
+                    }
+                    else
+                    {
+                        merged.Add(current);
+                    }
+                }
+
+                remainingCount = merged.Count;
+                return SaveUnlocked(filePath, merged);
             }
-
-            var merged = new List<PendingUninstallEntry>(currentEntries.Count);
-            foreach (var current in currentEntries)
-            {
-                string key = Key(current);
-                if (!outcomes.TryGetValue(key, out var outcome))
-                {
-                    // Added by another process while this replay was walking bundles: keep it.
-                    merged.Add(current);
-                    continue;
-                }
-
-                if (outcome.Drop)
-                {
-                    continue;
-                }
-
-                if (outcome.Updated != null)
-                {
-                    merged.Add(outcome.Updated);
-                }
-                else
-                {
-                    merged.Add(current);
-                }
-            }
-
-            remainingCount = merged.Count;
-            return SaveUnlocked(filePath, merged);
         }
     }
 

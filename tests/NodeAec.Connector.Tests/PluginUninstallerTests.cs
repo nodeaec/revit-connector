@@ -478,6 +478,99 @@ public class PluginUninstallerTests : IDisposable
     }
 
     [Fact]
+    public void PendingUninstallStore_LockContentionTimeout_FailsClosedAndSurfacesPersistFailure()
+    {
+        string machine = NewRoot("machine");
+        string existingBundle = CreateBundle(machine, "Existing.bundle", ProductJson(SampleSlug));
+        string newBundle = CreateBundle(machine, "Second.bundle", ProductJson(OtherSlug));
+        PendingUninstallEntry initial = Pending(SampleSlug, existingBundle);
+        Assert.True(PendingUninstallStore.Save(_pendingFile, new[] { initial }));
+        string snapshotBefore = File.ReadAllText(_pendingFile);
+
+        string lockPath = _pendingFile + ".lock";
+        PendingUninstallStore.CrossProcessLockTimeoutMsOverride.Value = 40;
+        try
+        {
+            using (new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                bool loaded = PendingUninstallStore.TryLoad(_pendingFile, out var status, out var entries);
+                Assert.False(loaded);
+                Assert.Equal(PendingUninstallLoadStatus.Failed, status);
+                Assert.Empty(entries);
+
+                var (_, loadedCleanly) = PendingUninstallStore.ReconcileWithStatus(_pendingFile);
+                Assert.False(loadedCleanly);
+
+                Assert.False(PendingUninstallStore.Save(_pendingFile, Array.Empty<PendingUninstallEntry>()));
+                Assert.False(PendingUninstallStore.Add(_pendingFile, new[] { Pending(OtherSlug, newBundle) }));
+                Assert.False(PendingUninstallStore.Update(_pendingFile, Pending(SampleSlug, existingBundle)));
+                Assert.False(PendingUninstallStore.Remove(_pendingFile, SampleSlug, existingBundle));
+                Assert.False(PendingUninstallStore.ApplyReplayResults(
+                    _pendingFile,
+                    new Dictionary<string, ReplayEntryOutcome>(StringComparer.OrdinalIgnoreCase),
+                    out _));
+
+                var uninstallResult = PluginUninstaller.Uninstall(
+                    OtherSlug,
+                    new[] { machine },
+                    _pendingFile,
+                    deleteDirectory: _ => throw new UnauthorizedAccessException("ACL denied"));
+                Assert.Contains(PendingUninstallMessages.PersistFailed, uninstallResult.Message);
+            }
+        }
+        finally
+        {
+            PendingUninstallStore.CrossProcessLockTimeoutMsOverride.Value = null;
+        }
+
+        // Queue file was never modified without cross-process mutual exclusion.
+        Assert.Equal(snapshotBefore, File.ReadAllText(_pendingFile));
+        var preserved = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.Equal(existingBundle, preserved.BundlePath);
+    }
+
+    [Fact]
+    public void PendingUninstallStore_ReadOnlyDirectory_FallsBackToNoOpForReadAndFailsWrite()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // Unix directory mode simulation has no direct equivalent on Windows here.
+        }
+
+        string roDir = Path.Combine(_root, "readonly-queue");
+        Directory.CreateDirectory(roDir);
+        string roPendingFile = Path.Combine(roDir, PendingUninstallStore.FileName);
+        string roLockFile = roPendingFile + ".lock";
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        Assert.True(PendingUninstallStore.Save(roPendingFile, new[] { Pending(SampleSlug, bundle) }));
+        if (File.Exists(roLockFile))
+        {
+            File.Delete(roLockFile);
+        }
+
+        UnixFileMode originalMode = File.GetUnixFileMode(roDir);
+        File.SetUnixFileMode(roDir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            // Lock file cannot be created in a read-only directory: NoOpScope still allows reads.
+            bool loaded = PendingUninstallStore.TryLoad(roPendingFile, out var status, out var entries);
+            Assert.True(loaded);
+            Assert.Equal(PendingUninstallLoadStatus.Loaded, status);
+            var entry = Assert.Single(entries);
+            Assert.Equal(bundle, entry.BundlePath);
+            Assert.False(File.Exists(roLockFile));
+
+            // Write calls fail cleanly on the read-only directory without corrupting the queue.
+            Assert.False(PendingUninstallStore.Add(roPendingFile, new[] { Pending(OtherSlug, Path.Combine(machine, "Other.bundle")) }));
+        }
+        finally
+        {
+            File.SetUnixFileMode(roDir, originalMode);
+        }
+    }
+
+    [Fact]
     public void ReplayPending_MalformedProductMetadata_KeepsEntryAsRejectedInsteadOfSilentlyDiscarding()
     {
         string machine = NewRoot("machine");
