@@ -536,33 +536,37 @@ public class UninstallElevationTests : IDisposable
     {
         string bundle = CreateBundle();
         int launchCount = 0;
-        Func<ProcessStartInfo, int> observer = _ =>
+        var previousLauncher = ElevatedBundleRemover.ElevatedLauncher;
+        var previousResolver = ElevatedBundleRemover.PowerShellPathResolver;
+        try
         {
-            launchCount++;
-            return 0;
-        };
+            ElevatedBundleRemover.PowerShellPathResolver = () => "/test/powershell.exe";
+            ElevatedBundleRemover.ElevatedLauncher = _ =>
+            {
+                launchCount++;
+                return 0;
+            };
 
-        // Positive control: the explicit manual administrator route invokes the launcher.
-        var manual = ElevatedBundleRemover.RemoveForTests(
-            bundle,
-            SampleSlug,
-            _machineRoot,
-            "/test/powershell.exe",
-            observer,
-            _ => PathState.Present,
-            _ => PathState.Present);
-        Assert.Equal(1, launchCount);
-        Assert.Equal(ElevatedRemovalOutcome.Blocked, manual.Outcome);
+            // Positive control: the production manual administrator route invokes the shared hook.
+            var manual = ElevatedBundleRemover.Remove(bundle, SampleSlug, _machineRoot);
+            Assert.Equal(1, launchCount);
+            Assert.Equal(ElevatedRemovalOutcome.Blocked, manual.Outcome);
 
-        // Replay route: even on a permission failure, startup replay never elevates.
-        PendingUninstallStore.Save(_pendingFile, new[] { Pending(bundle) });
-        var replay = PluginUninstaller.ReplayPending(
-            new[] { _machineRoot },
-            _pendingFile,
-            deleteDirectory: _ => throw new UnauthorizedAccessException("ACL denied"));
+            // Replay route: even on a permission failure, startup replay never invokes the shared hook.
+            PendingUninstallStore.Save(_pendingFile, new[] { Pending(bundle) });
+            var replay = PluginUninstaller.ReplayPending(
+                new[] { _machineRoot },
+                _pendingFile,
+                deleteDirectory: _ => throw new UnauthorizedAccessException("ACL denied"));
 
-        Assert.Equal(1, launchCount); // zero launches added by ReplayPending
-        Assert.Equal(1, replay.StillPending);
+            Assert.Equal(1, launchCount); // zero launches added by ReplayPending
+            Assert.Equal(1, replay.StillPending);
+        }
+        finally
+        {
+            ElevatedBundleRemover.ElevatedLauncher = previousLauncher;
+            ElevatedBundleRemover.PowerShellPathResolver = previousResolver;
+        }
     }
 
     // ---------- Pending store reconciliation ----------

@@ -346,6 +346,21 @@ finally {
     }
 
     /// <summary>
+    /// Internal launch hook used by <see cref="Remove"/> (and by <see cref="RemoveForTests"/> when
+    /// no per-call override is supplied). Defaults to <see cref="StartElevated"/>; tests may
+    /// replace and restore it in a <c>try/finally</c> block so one shared observer intercepts any
+    /// elevation attempt regardless of which route triggered it.
+    /// </summary>
+    internal static Func<ProcessStartInfo, int> ElevatedLauncher { get; set; } = StartElevated;
+
+    /// <summary>
+    /// Internal resolver for the OS Windows PowerShell path used by <see cref="Remove"/>.
+    /// Defaults to <see cref="FindWindowsPowerShellPath()"/>; tests may replace and restore it in
+    /// a <c>try/finally</c> block to exercise <see cref="Remove"/> headlessly off Windows.
+    /// </summary>
+    internal static Func<string?> PowerShellPathResolver { get; set; } = FindWindowsPowerShellPath;
+
+    /// <summary>
     /// Removes <paramref name="bundleDir"/> through an elevated PowerShell after verifying that
     /// it is a strict direct child of <paramref name="machineRoot"/> and that its metadata names
     /// <paramref name="slug"/>. Never throws.
@@ -356,14 +371,14 @@ finally {
     /// <returns>The observed outcome of the attempt.</returns>
     internal static ElevatedRemovalResult Remove(string bundleDir, string slug, string machineRoot)
     {
-        string? powerShell = FindWindowsPowerShellPath();
+        string? powerShell = PowerShellPathResolver();
         if (powerShell == null)
         {
             ConnectorLog.Write("WARN", "Auxiliar de remoção como administrador indisponível (Windows PowerShell não encontrado).");
             return new ElevatedRemovalResult(ElevatedRemovalOutcome.Rejected, ElevatedRemovalBlockReason.HelperUnavailable);
         }
 
-        return RemoveCore(bundleDir, slug, machineRoot, powerShell, StartElevated, PathProbe.ObserveDirectory, PathProbe.ObserveFile);
+        return RemoveCore(bundleDir, slug, machineRoot, powerShell, ElevatedLauncher, PathProbe.ObserveDirectory, PathProbe.ObserveFile);
     }
 
     /// <summary>
@@ -374,7 +389,7 @@ finally {
     /// <param name="slug">Expected product slug encoded into the helper.</param>
     /// <param name="machineRoot">Machine ApplicationPlugins root.</param>
     /// <param name="powerShellPath">Helper executable used to build the start info.</param>
-    /// <param name="startProcess">Launches the helper and returns its exit code.</param>
+    /// <param name="startProcess">Launches the helper and returns its exit code, or <c>null</c> to use <see cref="ElevatedLauncher"/>.</param>
     /// <param name="observeDirectory">Directory probe used after the helper.</param>
     /// <param name="observeFile">File probe used after the helper.</param>
     /// <returns>The observed outcome of the attempt.</returns>
@@ -383,11 +398,11 @@ finally {
         string slug,
         string machineRoot,
         string powerShellPath,
-        Func<ProcessStartInfo, int> startProcess,
+        Func<ProcessStartInfo, int>? startProcess,
         Func<string, PathState> observeDirectory,
         Func<string, PathState> observeFile)
     {
-        return RemoveCore(bundleDir, slug, machineRoot, powerShellPath, startProcess, observeDirectory, observeFile);
+        return RemoveCore(bundleDir, slug, machineRoot, powerShellPath, startProcess ?? ElevatedLauncher, observeDirectory, observeFile);
     }
 
     /// <summary>
