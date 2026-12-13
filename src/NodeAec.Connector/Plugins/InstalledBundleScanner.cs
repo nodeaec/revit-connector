@@ -61,7 +61,7 @@ internal static class InstalledBundleScanner
                 if (state == PathState.Unknown)
                 {
                     completed = false;
-                    ConnectorLog.Write("WARN", $"Não foi possível verificar a pasta de plugins {root}: acesso negado.");
+                    ConnectorLog.Write("WARN", "Não foi possível verificar uma pasta de plugins: acesso negado.");
                     continue;
                 }
 
@@ -70,7 +70,7 @@ internal static class InstalledBundleScanner
             catch (Exception ex)
             {
                 completed = false;
-                ConnectorLog.Write("WARN", $"Não foi possível listar {root}: {ex.GetType().Name}.");
+                ConnectorLog.Write("WARN", $"Não foi possível listar uma pasta de plugins: {ex.GetType().Name}.");
                 continue;
             }
 
@@ -115,11 +115,25 @@ internal static class InstalledBundleScanner
                 bundle.Version = appVersion;
             }
 
-            if (PluginInventory.TryParseProductFile(ReadSmallFile(Path.Combine(dir, PluginInventory.ProductFileName)),
-                    out string slug, out string version))
+            string productPath = Path.Combine(dir, PluginInventory.ProductFileName);
+            PathState productState = PathProbe.ObserveFile(productPath);
+            if (productState == PathState.Unknown)
             {
-                bundle.ProductSlug = slug;
-                bundle.Version = version;
+                return null;
+            }
+
+            if (productState == PathState.Present)
+            {
+                string? productText = ReadSmallFile(productPath);
+                if (PluginInventory.TryParseProductFile(productText, out string slug, out string version))
+                {
+                    bundle.ProductSlug = slug;
+                    bundle.Version = version;
+                }
+                else
+                {
+                    bundle.HasInvalidProductFile = true;
+                }
             }
 
             return bundle;

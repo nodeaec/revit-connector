@@ -63,6 +63,13 @@ internal sealed class InstalledBundle
 
     /// <summary>Full path of the <c>.bundle</c> folder.</summary>
     public string BundlePath { get; set; } = string.Empty;
+
+    /// <summary>
+    /// <c>true</c> when <c>NodeAec.product.json</c> exists in this bundle but could not be parsed
+    /// (malformed JSON, invalid slug/version, or oversized), so the bundle's product identity is
+    /// inconclusive.
+    /// </summary>
+    public bool HasInvalidProductFile { get; set; }
 }
 
 /// <summary>Whether an owned plugin is installed on this computer.</summary>
@@ -416,20 +423,23 @@ internal static class PluginInventory
 
     /// <summary>
     /// Whether another copy or pending entry of <paramref name="slug"/> may still be present.
-    /// An incomplete scan counts as "may still be present": an unreadable root or bundle metadata
-    /// is never treated as proof that the product is gone. A product-level success message may
-    /// only be shown when this returns <c>false</c>.
+    /// An incomplete scan, a bundle with an invalid/oversized <c>NodeAec.product.json</c>, or a
+    /// compatible legacy bundle (no slug, matching <paramref name="productName"/>) all count as
+    /// "may still be present" so product-level success is never announced while a loadable copy
+    /// remains. Unrelated third-party bundles (no product file, different name) do not block success.
     /// </summary>
     /// <param name="installed">Bundles from the last scan; <c>null</c> when not scanned.</param>
     /// <param name="pending">Pending entries from the queue.</param>
     /// <param name="slug">Product slug.</param>
     /// <param name="scanCompleted">Whether the scan read every root and metadata file.</param>
-    /// <returns><c>true</c> when another copy or pending entry remains.</returns>
+    /// <param name="productName">Optional product display name used to recognize compatible legacy bundles.</param>
+    /// <returns><c>true</c> when another copy, compatible legacy copy, or inconclusive metadata remains.</returns>
     internal static bool HasRemainingCopy(
         IReadOnlyList<InstalledBundle>? installed,
         IEnumerable<PendingUninstallEntry>? pending,
         string slug,
-        bool scanCompleted)
+        bool scanCompleted,
+        string? productName = null)
     {
         if (!scanCompleted)
         {
@@ -445,7 +455,11 @@ internal static class PluginInventory
 
         return installed != null &&
                installed.Any(bundle => bundle != null &&
-                                       string.Equals(bundle.ProductSlug, slug, StringComparison.OrdinalIgnoreCase));
+                   (string.Equals(bundle.ProductSlug, slug, StringComparison.OrdinalIgnoreCase) ||
+                    bundle.HasInvalidProductFile ||
+                    (string.IsNullOrWhiteSpace(bundle.ProductSlug) &&
+                     !string.IsNullOrWhiteSpace(productName) &&
+                     SameName(bundle.DisplayName, productName))));
     }
 
     /// <summary>
