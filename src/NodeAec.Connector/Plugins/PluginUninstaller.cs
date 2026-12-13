@@ -1,10 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
 using NodeAec.Connector.Config;
 using NodeAec.Connector.Diagnostics;
 using NodeAec.Connector.Storage;
@@ -45,6 +49,9 @@ internal static class PendingUninstallReasons
     /// <summary>A file is in use (loaded DLL or open handle); closing Revit is the resolution path.</summary>
     internal const string Locked = "locked";
 
+    /// <summary>The target path or bundle metadata could not be validated (refused by guard).</summary>
+    internal const string Rejected = "rejected";
+
     /// <summary>The cause could not be classified or the metadata could not be verified.</summary>
     internal const string Unknown = "unknown";
 
@@ -67,6 +74,11 @@ internal static class PendingUninstallReasons
         if (string.Equals(value, Locked, StringComparison.OrdinalIgnoreCase))
         {
             return Locked;
+        }
+
+        if (string.Equals(value, Rejected, StringComparison.OrdinalIgnoreCase))
+        {
+            return Rejected;
         }
 
         return Unknown;
@@ -153,6 +165,26 @@ internal static class PendingUninstallMessages
     internal const string UnknownWithoutElevation =
         "A remoção não foi concluída. Verifique as permissões da pasta e tente novamente.";
 
+    /// <summary>Path or bundle metadata was refused by the validation guard.</summary>
+    internal const string Rejected =
+        "A remoção automática foi recusada porque a pasta ou os metadados deste plugin não puderam ser validados.";
+
+    /// <summary>Path or bundle metadata was refused after the manifest was already removed.</summary>
+    internal const string RejectedDisabled =
+        "O plugin não será mais carregado pelo Revit, mas a pasta restante não pôde ser validada para remoção automática.";
+
+    /// <summary>OS Windows PowerShell helper is unavailable on this computer.</summary>
+    internal const string HelperUnavailable =
+        "O auxiliar de remoção como administrador (Windows PowerShell) não está disponível neste computador.";
+
+    /// <summary>The elevated helper timed out and is still running in the background.</summary>
+    internal const string InProgress =
+        "A remoção como administrador ainda está em andamento em segundo plano. Aguarde a conclusão antes de tentar novamente.";
+
+    /// <summary>The pending queue file could not be read; existing entries were preserved on disk.</summary>
+    internal const string QueueReadFailed =
+        "Não foi possível ler a fila de desinstalações pendentes. O arquivo existente foi preservado.";
+
     /// <summary>
     /// Message for one or more pending entries of the same product. A permission denial wins over
     /// a lock because it is the stronger blocker; the row only says "disabled" when every entry's
@@ -173,13 +205,15 @@ internal static class PendingUninstallMessages
         string? reason = list.Select(entry => PendingUninstallReasons.Normalize(entry.Reason))
             .FirstOrDefault(value => value == PendingUninstallReasons.Permission);
         reason ??= list.Select(entry => PendingUninstallReasons.Normalize(entry.Reason))
+            .FirstOrDefault(value => value == PendingUninstallReasons.Rejected);
+        reason ??= list.Select(entry => PendingUninstallReasons.Normalize(entry.Reason))
             .FirstOrDefault(value => value == PendingUninstallReasons.Unknown);
         reason ??= PendingUninstallReasons.Locked;
         return Describe(reason, disabled, elevationAvailable);
     }
 
     /// <summary>Message for a stored reason and the observed manifest state.</summary>
-    /// <param name="reason">Permission, lock, unknown or a legacy <c>null</c>.</param>
+    /// <param name="reason">Permission, lock, rejected, unknown or a legacy <c>null</c>.</param>
     /// <param name="manifestRemoved">Whether <c>PackageContents.xml</c> was observed missing.</param>
     /// <param name="elevationAvailable">Whether the panel can offer the administrator action.</param>
     /// <returns>Display-ready message.</returns>
@@ -201,6 +235,8 @@ internal static class PendingUninstallMessages
                 }
 
                 return Locked;
+            case PendingUninstallReasons.Rejected:
+                return manifestRemoved ? RejectedDisabled : Rejected;
             default:
                 if (!elevationAvailable)
                 {
@@ -289,16 +325,54 @@ internal sealed class PendingUninstallEntry
     public bool ManifestRemoved { get; set; }
 }
 
+/// <summary>Result of reading <c>pending-uninstalls.json</c>, distinguishing absence from read/parse errors.</summary>
+internal enum PendingUninstallLoadStatus
+{
+    /// <summary>The queue file does not exist (safe to treat as empty).</summary>
+    Missing,
+
+    /// <summary>The queue file was read and parsed cleanly.</summary>
+    Loaded,
+
+    /// <summary>The queue file could not be read or contained invalid JSON; callers must not overwrite it.</summary>
+    Failed,
+}
+
+/// <summary>Per-entry outcome produced by <see cref="PluginUninstaller.ReplayPending"/> and reapplied under lock.</summary>
+internal sealed class ReplayEntryOutcome
+{
+    private ReplayEntryOutcome(bool drop, PendingUninstallEntry? updated)
+    {
+        Drop = drop;
+        Updated = updated;
+    }
+
+    /// <summary>Whether the entry should be removed from the queue (removed on disk or positively discarded).</summary>
+    public bool Drop { get; }
+
+    /// <summary>Updated entry to persist when <see cref="Drop"/> is <c>false</c>.</summary>
+    public PendingUninstallEntry? Updated { get; }
+
+    /// <summary>Drops the entry from the queue.</summary>
+    public static ReplayEntryOutcome Dropped() => new(drop: true, updated: null);
+
+    /// <summary>Keeps and updates the entry in the queue.</summary>
+    public static ReplayEntryOutcome Keep(PendingUninstallEntry updated) => new(drop: false, updated: updated);
+}
+
 /// <summary>
 /// Persists the bundles whose removal did not finish in
-/// <c>%APPDATA%\NodeAec\pending-uninstalls.json</c>. Reads and writes never throw: a missing or
-/// corrupt file simply means "nothing pending", and a failed write is reported by
-/// <see cref="Add"/> / <see cref="Save"/> / <see cref="Remove"/>.
+/// <c>%APPDATA%\NodeAec\pending-uninstalls.json</c>. Reads and writes never throw: absence is
+/// distinguished from read/parse failures so a corrupt or unreadable file is never overwritten by
+/// a later <see cref="Add"/>, <see cref="Update"/>, or <see cref="Reconcile"/>.
 /// </summary>
 internal static class PendingUninstallStore
 {
     /// <summary>File name in the Connector base directory.</summary>
     internal const string FileName = "pending-uninstalls.json";
+
+    /// <summary>Maximum time to wait for another Connector process holding the queue lock file.</summary>
+    private const int CrossProcessLockTimeoutMs = 5000;
 
     /// <summary>Indented JSON with fixed property names, readable by support without tooling.</summary>
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -308,97 +382,157 @@ internal static class PendingUninstallStore
     };
 
     /// <summary>
-    /// Serializes every read-modify-write of the queue inside this process. Startup replay and a
-    /// manual uninstall can otherwise load the same list and the last writer would drop the
-    /// other's entries. The lock is process-local; two Revit processes still need the atomic
-    /// file swap to avoid a corrupt file, and the last complete queue wins.
+    /// Serializes every read-modify-write of the queue inside this process. Always acquired before
+    /// the companion cross-process lock file so lock ordering is strictly consistent.
     /// </summary>
     internal static readonly object SyncRoot = new();
+
+    /// <summary>
+    /// Acquires an exclusive companion lock file (<c>.lock</c>) next to <paramref name="filePath"/>
+    /// so concurrent Revit processes serialize read-modify-write transactions on the queue.
+    /// Always called inside <see cref="SyncRoot"/>.
+    /// </summary>
+    private static IDisposable AcquireCrossProcessLock(string? filePath, bool createParentDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return NoOpScope.Instance;
+        }
+
+        string lockPath;
+        try
+        {
+            string full = Path.GetFullPath(filePath!);
+            string? dir = Path.GetDirectoryName(full);
+            if (string.IsNullOrEmpty(dir))
+            {
+                return NoOpScope.Instance;
+            }
+
+            if (!Directory.Exists(dir))
+            {
+                if (!createParentDirectory)
+                {
+                    return NoOpScope.Instance;
+                }
+
+                Directory.CreateDirectory(dir);
+            }
+
+            lockPath = full + ".lock";
+        }
+        catch
+        {
+            return NoOpScope.Instance;
+        }
+
+        var deadline = DateTime.UtcNow.AddMilliseconds(CrossProcessLockTimeoutMs);
+        int delayMs = 10;
+        while (true)
+        {
+            try
+            {
+                return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException) when (DateTime.UtcNow < deadline)
+            {
+                Thread.Sleep(delayMs);
+                delayMs = Math.Min(delayMs * 2, 50);
+            }
+            catch
+            {
+                // If the lock file cannot be created (e.g. read-only directory), proceed under SyncRoot
+                // and let the actual queue read/write report its own error.
+                return NoOpScope.Instance;
+            }
+        }
+    }
+
+    private sealed class NoOpScope : IDisposable
+    {
+        internal static readonly NoOpScope Instance = new();
+        public void Dispose() { }
+    }
 
     /// <summary>The pending file in the Connector base directory.</summary>
     /// <returns>Absolute path; the file may not exist.</returns>
     internal static string DefaultFilePath() => Path.Combine(LeaseStorage.GetBaseDirectory(), FileName);
 
     /// <summary>
-    /// Reads the pending entries. A missing file returns an empty list; malformed JSON, an
-    /// unreadable file, or entries without slug/path are discarded with a warning. Legacy
-    /// entries without <see cref="PendingUninstallEntry.Reason"/> load with <c>null</c> and
+    /// Reads the pending entries while distinguishing a missing file from a read/parse error.
+    /// Legacy entries without <see cref="PendingUninstallEntry.Reason"/> load with <c>null</c> and
     /// <see cref="PendingUninstallEntry.ManifestRemoved"/> <c>false</c>.
     /// </summary>
     /// <param name="filePath">Pending file path.</param>
-    /// <returns>Entries that can be replayed; empty when there are none.</returns>
-    internal static IReadOnlyList<PendingUninstallEntry> Load(string filePath)
+    /// <param name="status">Whether the file was missing, loaded, or failed to read/parse.</param>
+    /// <param name="entries">Entries loaded (empty on missing or failure).</param>
+    /// <returns><c>true</c> when the queue state is known (missing or loaded); <c>false</c> on read/parse error.</returns>
+    internal static bool TryLoad(
+        string filePath,
+        out PendingUninstallLoadStatus status,
+        out IReadOnlyList<PendingUninstallEntry> entries)
     {
         lock (SyncRoot)
         {
-            if (string.IsNullOrWhiteSpace(filePath))
-            {
-                return Array.Empty<PendingUninstallEntry>();
-            }
-
-            try
-            {
-                if (!File.Exists(filePath))
-                {
-                    return Array.Empty<PendingUninstallEntry>();
-                }
-
-                string json = File.ReadAllText(filePath);
-                var parsed = JsonSerializer.Deserialize<List<PendingUninstallEntry>>(json, JsonOptions);
-                if (parsed == null)
-                {
-                    return Array.Empty<PendingUninstallEntry>();
-                }
-
-                var entries = new List<PendingUninstallEntry>(parsed.Count);
-                foreach (var entry in parsed)
-                {
-                    if (entry == null)
-                    {
-                        continue;
-                    }
-
-                    if (string.IsNullOrWhiteSpace(entry.Slug) || string.IsNullOrWhiteSpace(entry.BundlePath))
-                    {
-                        ConnectorLog.Write("WARN", "Entrada de desinstalação pendente inválida descartada.");
-                        continue;
-                    }
-
-                    entry.Reason = PendingUninstallReasons.Normalize(entry.Reason);
-                    entries.Add(entry);
-                }
-
-                return entries;
-            }
-            catch (Exception ex)
-            {
-                ConnectorLog.Write("WARN", $"Não foi possível ler as desinstalações pendentes: {ex.GetType().Name}.");
-                return Array.Empty<PendingUninstallEntry>();
-            }
+            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: false);
+            return TryLoadUnlocked(filePath, out status, out entries);
         }
+    }
+
+    /// <summary>
+    /// Reads the pending entries. A missing file returns an empty list; a read/parse failure also
+    /// returns an empty list here for compatibility, while write operations use <see cref="TryLoad"/>
+    /// to avoid overwriting an unreadable or malformed file.
+    /// </summary>
+    /// <param name="filePath">Pending file path.</param>
+    /// <returns>Entries that can be replayed; empty when there are none or when the file failed to load.</returns>
+    internal static IReadOnlyList<PendingUninstallEntry> Load(string filePath)
+    {
+        TryLoad(filePath, out _, out var entries);
+        return entries;
     }
 
     /// <summary>
     /// Drops pending entries whose folder is observed missing (removal already happened) and
     /// returns the remaining entries. The file is rewritten only when something was resolved.
-    /// An inconclusive probe keeps the entry: absence must be observed, never assumed.
+    /// An inconclusive probe keeps the entry; a queue read failure leaves the file untouched.
     /// </summary>
     /// <param name="filePath">Pending file path.</param>
     /// <returns>Entries still worth showing.</returns>
     internal static IReadOnlyList<PendingUninstallEntry> Reconcile(string filePath)
     {
+        return ReconcileWithStatus(filePath).Entries;
+    }
+
+    /// <summary>
+    /// Drops pending entries whose folder is observed missing and reports whether the queue file
+    /// could be read cleanly. Accepts an optional directory probe for deterministic unit tests.
+    /// </summary>
+    /// <param name="filePath">Pending file path.</param>
+    /// <param name="observeDirectory">Optional probe override (defaults to <see cref="PathProbe.ObserveDirectory"/>).</param>
+    /// <returns>Remaining entries and whether the queue file was read without error.</returns>
+    internal static (IReadOnlyList<PendingUninstallEntry> Entries, bool LoadedCleanly) ReconcileWithStatus(
+        string filePath,
+        Func<string, PathState>? observeDirectory = null)
+    {
+        Func<string, PathState> probe = observeDirectory ?? PathProbe.ObserveDirectory;
         lock (SyncRoot)
         {
-            var entries = Load(filePath);
-            if (entries.Count == 0)
+            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: false);
+            if (!TryLoadUnlocked(filePath, out PendingUninstallLoadStatus status, out var entries))
             {
-                return entries;
+                return (Array.Empty<PendingUninstallEntry>(), false);
+            }
+
+            if (status == PendingUninstallLoadStatus.Missing || entries.Count == 0)
+            {
+                return (entries, true);
             }
 
             var kept = new List<PendingUninstallEntry>(entries.Count);
             foreach (var entry in entries)
             {
-                if (PathProbe.ObserveDirectory(entry.BundlePath) == PathState.Missing)
+                if (probe(entry.BundlePath) == PathState.Missing)
                 {
                     ConnectorLog.Write("INFO", $"Desinstalação pendente resolvida (pasta ausente): {SafeName(entry.BundlePath)}.");
                     continue;
@@ -407,12 +541,12 @@ internal static class PendingUninstallStore
                 kept.Add(entry);
             }
 
-            if (kept.Count != entries.Count && !Save(filePath, kept))
+            if (kept.Count != entries.Count && !SaveUnlocked(filePath, kept))
             {
                 ConnectorLog.Write("ERROR", "Não foi possível atualizar o arquivo de desinstalações pendentes.");
             }
 
-            return kept;
+            return (kept, true);
         }
     }
 
@@ -428,64 +562,40 @@ internal static class PendingUninstallStore
     {
         lock (SyncRoot)
         {
-            try
-            {
-                var snapshot = new List<PendingUninstallEntry>(entries == null ? 0 : entries.Count);
-                if (entries != null)
-                {
-                    foreach (var entry in entries)
-                    {
-                        if (entry != null)
-                        {
-                            snapshot.Add(entry);
-                        }
-                    }
-                }
-
-                if (snapshot.Count == 0)
-                {
-                    if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
-                    {
-                        File.Delete(filePath);
-                    }
-
-                    return true;
-                }
-
-                string json = JsonSerializer.Serialize(snapshot, JsonOptions);
-                LeaseStorage.WriteAllBytesAtomic(filePath, Encoding.UTF8.GetBytes(json));
-                return true;
-            }
-            catch (Exception ex)
-            {
-                ConnectorLog.Write("ERROR", $"Não foi possível salvar as desinstalações pendentes: {ex.GetType().Name}.");
-                return false;
-            }
+            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: true);
+            return SaveUnlocked(filePath, entries);
         }
     }
 
     /// <summary>
     /// Merges <paramref name="entries"/> with the pending file, deduplicating by
     /// (<see cref="PendingUninstallEntry.Slug"/>, <see cref="PendingUninstallEntry.BundlePath"/>)
-    /// case-insensitively and saving atomically. Entries already pending keep their original
-    /// <see cref="PendingUninstallEntry.RequestedAtUtc"/>.
+    /// case-insensitively and saving atomically. If the existing file cannot be read or parsed,
+    /// returns <c>false</c> without overwriting it so existing pending entries are preserved.
     /// </summary>
     /// <param name="filePath">Pending file path.</param>
     /// <param name="entries">New entries to append.</param>
-    /// <returns><c>false</c> when the file could not be written.</returns>
+    /// <returns><c>false</c> when the existing file could not be read or the write failed.</returns>
     internal static bool Add(string filePath, IEnumerable<PendingUninstallEntry> entries)
     {
         lock (SyncRoot)
         {
+            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: true);
             if (entries == null)
             {
+                return false;
+            }
+
+            if (!TryLoadUnlocked(filePath, out _, out var existingEntries))
+            {
+                ConnectorLog.Write("ERROR", "Fila de desinstalações pendentes ilegível; novas entradas não sobrescreverão o arquivo existente.");
                 return false;
             }
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var merged = new List<PendingUninstallEntry>();
 
-            foreach (var existing in Load(filePath))
+            foreach (var existing in existingEntries)
             {
                 if (seen.Add(Key(existing)))
                 {
@@ -520,7 +630,7 @@ internal static class PendingUninstallStore
                 }
             }
 
-            return Save(filePath, merged);
+            return SaveUnlocked(filePath, merged);
         }
     }
 
@@ -528,38 +638,51 @@ internal static class PendingUninstallStore
     /// <param name="filePath">Pending file path.</param>
     /// <param name="slug">Product slug.</param>
     /// <param name="bundlePath">Bundle folder.</param>
-    /// <returns><c>true</c> when the file matches the filtered list (including when nothing changed).</returns>
+    /// <returns><c>true</c> when the file matches the filtered list; <c>false</c> when reading or writing failed.</returns>
     internal static bool Remove(string filePath, string slug, string bundlePath)
     {
         lock (SyncRoot)
         {
-            var entries = Load(filePath);
+            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: false);
+            if (!TryLoadUnlocked(filePath, out _, out var entries))
+            {
+                return false;
+            }
+
             var kept = entries
                 .Where(entry => !string.Equals(entry.Slug, slug, StringComparison.OrdinalIgnoreCase) ||
                                 !string.Equals(entry.BundlePath, bundlePath, StringComparison.OrdinalIgnoreCase))
                 .ToList();
-            return kept.Count == entries.Count || Save(filePath, kept);
+            return kept.Count == entries.Count || SaveUnlocked(filePath, kept);
         }
     }
 
     /// <summary>
     /// Replaces one exact entry (same slug and bundle path) with an updated reason/manifest state,
-    /// serialized with replay and the other queue writers. Returns <c>false</c> when the file
-    /// could not be written; the in-memory entry remains visible to the panel.
+    /// serialized across processes. Never reintroduces an entry that was already removed by another
+    /// instance unless <paramref name="addIfMissing"/> is <c>true</c> and the bundle folder is not
+    /// observed missing. Returns <c>false</c> when reading or writing fails.
     /// </summary>
     /// <param name="filePath">Pending file path.</param>
     /// <param name="updated">Entry to persist.</param>
+    /// <param name="addIfMissing">Whether to insert the entry if absent and its folder still exists.</param>
     /// <returns><c>true</c> when the file matches the updated queue.</returns>
-    internal static bool Update(string filePath, PendingUninstallEntry updated)
+    internal static bool Update(string filePath, PendingUninstallEntry updated, bool addIfMissing = false)
     {
         lock (SyncRoot)
         {
+            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: addIfMissing);
             if (updated == null)
             {
                 return false;
             }
 
-            var entries = Load(filePath).ToList();
+            if (!TryLoadUnlocked(filePath, out _, out var existingEntries))
+            {
+                return false;
+            }
+
+            var entries = existingEntries.ToList();
             bool found = false;
             for (int i = 0; i < entries.Count; i++)
             {
@@ -574,17 +697,184 @@ internal static class PendingUninstallStore
 
             if (!found)
             {
+                if (!addIfMissing || PathProbe.ObserveDirectory(updated.BundlePath) == PathState.Missing)
+                {
+                    return true;
+                }
+
                 entries.Add(updated);
             }
 
-            return Save(filePath, entries);
+            return SaveUnlocked(filePath, entries);
+        }
+    }
+
+    /// <summary>
+    /// Reapplies replay outcomes onto a fresh read of the queue file under both in-process and
+    /// cross-process locks, so entries added concurrently by another Revit instance are preserved.
+    /// </summary>
+    /// <param name="filePath">Pending file path.</param>
+    /// <param name="outcomes">Outcomes keyed by <see cref="Key(PendingUninstallEntry)"/>.</param>
+    /// <param name="remainingCount">Number of entries written back to disk.</param>
+    /// <returns><c>true</c> when the merged queue was persisted cleanly.</returns>
+    internal static bool ApplyReplayResults(
+        string filePath,
+        IReadOnlyDictionary<string, ReplayEntryOutcome> outcomes,
+        out int remainingCount)
+    {
+        remainingCount = 0;
+        lock (SyncRoot)
+        {
+            using var fileLock = AcquireCrossProcessLock(filePath, createParentDirectory: false);
+            if (!TryLoadUnlocked(filePath, out PendingUninstallLoadStatus status, out var currentEntries))
+            {
+                return false;
+            }
+
+            if (status == PendingUninstallLoadStatus.Missing && currentEntries.Count == 0)
+            {
+                return true;
+            }
+
+            var merged = new List<PendingUninstallEntry>(currentEntries.Count);
+            foreach (var current in currentEntries)
+            {
+                string key = Key(current);
+                if (!outcomes.TryGetValue(key, out var outcome))
+                {
+                    // Added by another process while this replay was walking bundles: keep it.
+                    merged.Add(current);
+                    continue;
+                }
+
+                if (outcome.Drop)
+                {
+                    continue;
+                }
+
+                if (outcome.Updated != null)
+                {
+                    merged.Add(outcome.Updated);
+                }
+                else
+                {
+                    merged.Add(current);
+                }
+            }
+
+            remainingCount = merged.Count;
+            return SaveUnlocked(filePath, merged);
         }
     }
 
     /// <summary>Identity of a pending entry: slug and bundle path compared case-insensitively.</summary>
     /// <param name="entry">Entry to identify.</param>
     /// <returns>The deduplication key.</returns>
-    private static string Key(PendingUninstallEntry entry) => entry.Slug + "\u0000" + entry.BundlePath;
+    internal static string Key(PendingUninstallEntry entry) => entry.Slug + "\u0000" + entry.BundlePath;
+
+    private static bool TryLoadUnlocked(
+        string filePath,
+        out PendingUninstallLoadStatus status,
+        out IReadOnlyList<PendingUninstallEntry> entries)
+    {
+        entries = Array.Empty<PendingUninstallEntry>();
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            status = PendingUninstallLoadStatus.Missing;
+            return true;
+        }
+
+        PathState fileState = PathProbe.ObserveFile(filePath);
+        if (fileState == PathState.Missing)
+        {
+            status = PendingUninstallLoadStatus.Missing;
+            return true;
+        }
+
+        if (fileState == PathState.Unknown)
+        {
+            ConnectorLog.Write("WARN", "Não foi possível verificar o arquivo de desinstalações pendentes (acesso negado ou erro de E/S).");
+            status = PendingUninstallLoadStatus.Failed;
+            return false;
+        }
+
+        try
+        {
+            string json = File.ReadAllText(filePath);
+            var parsed = JsonSerializer.Deserialize<List<PendingUninstallEntry>>(json, JsonOptions);
+            if (parsed == null)
+            {
+                ConnectorLog.Write("WARN", "Arquivo de desinstalações pendentes contém JSON nulo ou inválido.");
+                status = PendingUninstallLoadStatus.Failed;
+                return false;
+            }
+
+            var loaded = new List<PendingUninstallEntry>(parsed.Count);
+            foreach (var entry in parsed)
+            {
+                if (entry == null)
+                {
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(entry.Slug) || string.IsNullOrWhiteSpace(entry.BundlePath))
+                {
+                    ConnectorLog.Write("WARN", "Entrada de desinstalação pendente inválida descartada.");
+                    continue;
+                }
+
+                entry.Reason = PendingUninstallReasons.Normalize(entry.Reason);
+                loaded.Add(entry);
+            }
+
+            status = PendingUninstallLoadStatus.Loaded;
+            entries = loaded;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ConnectorLog.Write("WARN", $"Não foi possível ler as desinstalações pendentes: {ex.GetType().Name}.");
+            status = PendingUninstallLoadStatus.Failed;
+            return false;
+        }
+    }
+
+    private static bool SaveUnlocked(string filePath, IReadOnlyList<PendingUninstallEntry> entries)
+    {
+        try
+        {
+            var snapshot = new List<PendingUninstallEntry>(entries == null ? 0 : entries.Count);
+            if (entries != null)
+            {
+                foreach (var entry in entries)
+                {
+                    if (entry != null)
+                    {
+                        snapshot.Add(entry);
+                    }
+                }
+            }
+
+            if (snapshot.Count == 0)
+            {
+                if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
+                {
+                    File.Delete(filePath);
+                }
+
+                return true;
+            }
+
+            string json = JsonSerializer.Serialize(snapshot, JsonOptions);
+            LeaseStorage.WriteAllBytesAtomic(filePath, Encoding.UTF8.GetBytes(json));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            ConnectorLog.Write("ERROR", $"Não foi possível salvar as desinstalações pendentes: {ex.GetType().Name}.");
+            return false;
+        }
+    }
 
     private static string SafeName(string path)
     {
@@ -840,13 +1130,7 @@ internal static class PluginUninstaller
         Action<string>? deleteDirectory = null,
         Action<string>? deleteFile = null)
     {
-        // Serialize the whole read-modify-write with manual uninstalls and elevated retries:
-        // otherwise a queue entry added while this replay walks the folders would be overwritten
-        // by the replay's stale "remaining" list.
-        lock (PendingUninstallStore.SyncRoot)
-        {
-            return ReplayPendingCore(roots, pendingFilePath, deleteDirectory, deleteFile);
-        }
+        return ReplayPendingCore(roots, pendingFilePath, deleteDirectory, deleteFile);
     }
 
     private static (int Removed, int StillPending, int Discarded) ReplayPendingCore(
@@ -857,12 +1141,18 @@ internal static class PluginUninstaller
     {
         int removed = 0;
         int discarded = 0;
-        var remaining = new List<PendingUninstallEntry>();
+        int keptFromSnapshot = 0;
+        var outcomes = new Dictionary<string, ReplayEntryOutcome>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
-            var entries = PendingUninstallStore.Load(pendingFilePath);
-            if (entries.Count == 0)
+            if (!PendingUninstallStore.TryLoad(pendingFilePath, out PendingUninstallLoadStatus loadStatus, out var entries))
+            {
+                ConnectorLog.Write("WARN", "Reprocessamento de desinstalações pendentes adiado: não foi possível ler a fila.");
+                return (0, 0, 0);
+            }
+
+            if (loadStatus == PendingUninstallLoadStatus.Missing || entries.Count == 0)
             {
                 return (0, 0, 0);
             }
@@ -870,13 +1160,17 @@ internal static class PluginUninstaller
             Action<string> delete = deleteDirectory ?? DeleteBundleDirectory;
             var rootList = roots == null ? new List<string>() : new List<string>(roots);
 
+            // Walk and delete bundles WITHOUT holding the queue lock so another Revit instance or
+            // manual uninstall can record new entries; results are reapplied onto a fresh read below.
             foreach (var entry in entries)
             {
+                string key = PendingUninstallStore.Key(entry);
                 try
                 {
                     if (PathProbe.ObserveDirectory(entry.BundlePath) == PathState.Missing)
                     {
                         discarded++;
+                        outcomes[key] = ReplayEntryOutcome.Dropped();
                         continue;
                     }
 
@@ -892,6 +1186,23 @@ internal static class PluginUninstaller
                             "WARN",
                             $"Remoção pendente descartada para {SafeName(entry.BundlePath)}: o bundle não pertence mais ao Node.aec.");
                         discarded++;
+                        outcomes[key] = ReplayEntryOutcome.Dropped();
+                        continue;
+                    }
+
+                    if (state == ManagedBundleState.InvalidMetadata)
+                    {
+                        // Malformed or oversized metadata is kept with an explicit refusal reason
+                        // instead of being silently dropped, so the panel shows why automatic removal stopped.
+                        entry.Attempts = BumpAttempts(entry.Attempts);
+                        entry.Reason = PendingUninstallReasons.Rejected;
+                        entry.ManifestRemoved = entry.ManifestRemoved ||
+                            PathProbe.ObserveFile(Path.Combine(entry.BundlePath, ManifestFileName)) == PathState.Missing;
+                        keptFromSnapshot++;
+                        outcomes[key] = ReplayEntryOutcome.Keep(entry);
+                        ConnectorLog.Write(
+                            "WARN",
+                            $"Remoção pendente mantida como recusada para {SafeName(entry.BundlePath)} (tentativa {entry.Attempts}): metadados inválidos.");
                         continue;
                     }
 
@@ -903,7 +1214,8 @@ internal static class PluginUninstaller
                         entry.Reason = PendingUninstallReasons.Normalize(entry.Reason) ?? PendingUninstallReasons.Unknown;
                         entry.ManifestRemoved = entry.ManifestRemoved ||
                             PathProbe.ObserveFile(Path.Combine(entry.BundlePath, ManifestFileName)) == PathState.Missing;
-                        remaining.Add(entry);
+                        keptFromSnapshot++;
+                        outcomes[key] = ReplayEntryOutcome.Keep(entry);
                         ConnectorLog.Write(
                             "WARN",
                             $"Remoção pendente mantida para {SafeName(entry.BundlePath)} (tentativa {entry.Attempts}): dados do bundle indisponíveis.");
@@ -913,6 +1225,7 @@ internal static class PluginUninstaller
                     if (TryRemoveBundle(entry.BundlePath, delete, deleteFile, out string reason, out bool manifestRemoved))
                     {
                         removed++;
+                        outcomes[key] = ReplayEntryOutcome.Dropped();
                         ConnectorLog.Write("INFO", $"Remoção pendente concluída: {SafeName(entry.BundlePath)}.");
                         continue;
                     }
@@ -922,7 +1235,8 @@ internal static class PluginUninstaller
                     entry.Attempts = BumpAttempts(entry.Attempts);
                     entry.Reason = reason;
                     entry.ManifestRemoved = entry.ManifestRemoved || manifestRemoved;
-                    remaining.Add(entry);
+                    keptFromSnapshot++;
+                    outcomes[key] = ReplayEntryOutcome.Keep(entry);
                     ConnectorLog.Write(
                         "WARN",
                         $"Remoção pendente mantida para {SafeName(entry.BundlePath)} (tentativa {entry.Attempts}): {reason}.");
@@ -933,42 +1247,51 @@ internal static class PluginUninstaller
                     // instead of losing it.
                     entry.Attempts = BumpAttempts(entry.Attempts);
                     entry.Reason = PendingUninstallReasons.Unknown;
-                    remaining.Add(entry);
+                    keptFromSnapshot++;
+                    outcomes[key] = ReplayEntryOutcome.Keep(entry);
                     ConnectorLog.Write(
                         "WARN",
                         $"Remoção pendente mantida para {SafeName(entry.BundlePath)} (tentativa {entry.Attempts}): {ex.GetType().Name}.");
                 }
             }
 
-            if (!PendingUninstallStore.Save(pendingFilePath, remaining))
+            if (!PendingUninstallStore.ApplyReplayResults(pendingFilePath, outcomes, out int remainingCount))
             {
                 // The previous file is still on disk (atomic write), so the entries are retried
                 // on the next start rather than lost.
                 ConnectorLog.Write("ERROR", "Não foi possível atualizar o arquivo de desinstalações pendentes.");
+                return (removed, keptFromSnapshot, discarded);
             }
 
-            return (removed, remaining.Count, discarded);
+            return (removed, remainingCount, discarded);
         }
         catch (Exception ex)
         {
             // An unexpected failure outside the per-entry guard leaves the file untouched, so
             // the entries not processed yet are retried on the next start.
             ConnectorLog.Write("WARN", $"Reprocessamento de desinstalações pendentes interrompido: {ex.GetType().Name}.");
-            return (removed, remaining.Count, discarded);
+            return (removed, keptFromSnapshot, discarded);
         }
     }
 
     /// <summary>
-    /// Default recursive deletion: walks the tree without following reparse points, deletes
-    /// <c>NodeAec.product.json</c> last, and restores it if the final directory removal fails.
-    /// This keeps the pending entry verifiable after a partial deletion and never traverses a
-    /// junction or symbolic link.
+    /// Default recursive deletion: on Windows, holds native <c>CreateFileW</c> handles with
+    /// <c>FILE_FLAG_OPEN_REPARSE_POINT</c> and <c>FILE_SHARE_READ</c> throughout traversal and
+    /// deletes each directory/file/link by handle (<c>SetFileInformationByHandle</c>); on non-Windows
+    /// hosts, walks bottom-up without following reparse points, deletes <c>NodeAec.product.json</c>
+    /// last, and only restores it into a verified non-reparse bundle via <see cref="FileMode.CreateNew"/>.
     /// </summary>
     /// <param name="bundleDir">Bundle folder to delete.</param>
     private static void DeleteBundleDirectory(string bundleDir)
     {
         if (PathProbe.ObserveDirectory(bundleDir) != PathState.Present)
         {
+            return;
+        }
+
+        if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+        {
+            DeleteBundleDirectoryNative(bundleDir);
             return;
         }
 
@@ -989,8 +1312,93 @@ internal static class PluginUninstaller
         }
         catch
         {
-            TryRestoreProductFile(productFile, productJson);
+            TryRestoreProductFile(bundleDir, productFile, productJson);
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Windows native handle-bound bundle deletion: keeps the bundle directory handle and the
+    /// <c>NodeAec.product.json</c> handle open with <c>FILE_SHARE_READ</c> so neither can be
+    /// swapped during traversal, and deletes every entry by handle via <c>FileDispositionInfo</c>.
+    /// </summary>
+    private static void DeleteBundleDirectoryNative(string bundleDir)
+    {
+        using SafeFileHandle bundleHandle = NativeFileOps.OpenGuard(
+            bundleDir,
+            isDirectory: true,
+            NativeFileOps.GenericRead | NativeFileOps.DeleteAccess);
+        uint bundleAttrs = NativeFileOps.GetAttributes(bundleHandle);
+        if ((bundleAttrs & NativeFileOps.FileAttributeReparsePoint) != 0 ||
+            (bundleAttrs & NativeFileOps.FileAttributeDirectory) == 0)
+        {
+            return;
+        }
+
+        string productFile = Path.Combine(bundleDir, PluginInventory.ProductFileName);
+        SafeFileHandle? productHandle = NativeFileOps.TryOpenExistingGuard(
+            productFile,
+            isDirectory: false,
+            NativeFileOps.GenericRead | NativeFileOps.DeleteAccess);
+        if (productHandle == null)
+        {
+            // Marker disappeared after validation: leave payload intact for a verified retry.
+            return;
+        }
+
+        using (productHandle)
+        {
+            uint productAttrs = NativeFileOps.GetAttributes(productHandle);
+            if ((productAttrs & (NativeFileOps.FileAttributeReparsePoint | NativeFileOps.FileAttributeDirectory)) != 0)
+            {
+                return;
+            }
+
+            foreach (string entry in Directory.GetFileSystemEntries(bundleDir))
+            {
+                if (string.Equals(entry, productFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                DeleteEntryNative(entry);
+            }
+
+            NativeFileOps.DeleteByHandle(productHandle);
+        }
+
+        NativeFileOps.DeleteByHandle(bundleHandle);
+    }
+
+    private static void DeleteEntryNative(string entry)
+    {
+        SafeFileHandle? handle = NativeFileOps.TryOpenExistingGuard(
+            entry,
+            isDirectory: true,
+            NativeFileOps.FileReadAttributes | NativeFileOps.DeleteAccess);
+        if (handle == null)
+        {
+            return;
+        }
+
+        using (handle)
+        {
+            uint attrs = NativeFileOps.GetAttributes(handle);
+            if ((attrs & NativeFileOps.FileAttributeReparsePoint) != 0)
+            {
+                NativeFileOps.DeleteByHandle(handle);
+                return;
+            }
+
+            if ((attrs & NativeFileOps.FileAttributeDirectory) != 0)
+            {
+                foreach (string child in Directory.GetFileSystemEntries(entry))
+                {
+                    DeleteEntryNative(child);
+                }
+            }
+
+            NativeFileOps.DeleteByHandle(handle);
         }
     }
 
@@ -1071,15 +1479,134 @@ internal static class PluginUninstaller
         }
     }
 
-    private static void TryRestoreProductFile(string path, string content)
+    /// <summary>
+    /// Restores <c>NodeAec.product.json</c> only when the bundle folder is still a real directory
+    /// (not a reparse point) and the marker does not already exist (<see cref="FileMode.CreateNew"/>),
+    /// so a concurrent substitute file or link is never overwritten.
+    /// </summary>
+    internal static bool TryRestoreProductFile(string bundleDir, string path, string content)
     {
         try
         {
-            File.WriteAllText(path, content);
+            if (PathProbe.ObserveDirectory(bundleDir) != PathState.Present ||
+                PathProbe.IsReparsePoint(bundleDir))
+            {
+                return false;
+            }
+
+            using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            byte[] bytes = Encoding.UTF8.GetBytes(content);
+            stream.Write(bytes, 0, bytes.Length);
+            return true;
         }
         catch
         {
-            // Best-effort: the ACL may also deny the restore. The caller keeps the pending entry.
+            // Best-effort: the ACL may deny the restore or a file already exists.
+            return false;
+        }
+    }
+
+    private static class NativeFileOps
+    {
+        internal const uint GenericRead = 0x80000000;
+        internal const uint DeleteAccess = 0x00010000;
+        internal const uint FileReadAttributes = 0x00000080;
+        internal const uint FileShareRead = 0x00000001;
+        internal const uint OpenExisting = 3;
+        internal const uint FileFlagBackupSemantics = 0x02000000;
+        internal const uint FileFlagOpenReparsePoint = 0x00200000;
+        internal const uint FileAttributeDirectory = 0x00000010;
+        internal const uint FileAttributeReparsePoint = 0x00000400;
+        private const uint FileDispositionInfoClass = 4;
+        private const int ErrorFileNotFound = 2;
+        private const int ErrorPathNotFound = 3;
+        private const int ErrorAccessDenied = 5;
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern SafeFileHandle CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetFileInformationByHandle(
+            SafeFileHandle hFile,
+            byte[] lpFileInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetFileInformationByHandle(
+            SafeFileHandle hFile,
+            uint fileInformationClass,
+            byte[] lpFileInformation,
+            uint dwBufferSize);
+
+        internal static SafeFileHandle OpenGuard(string path, bool isDirectory, uint access)
+        {
+            uint flags = FileFlagOpenReparsePoint | (isDirectory ? FileFlagBackupSemantics : 0);
+            SafeFileHandle handle = CreateFileW(path, access, FileShareRead, IntPtr.Zero, OpenExisting, flags, IntPtr.Zero);
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                ThrowForWin32(error);
+            }
+
+            return handle;
+        }
+
+        internal static SafeFileHandle? TryOpenExistingGuard(string path, bool isDirectory, uint access)
+        {
+            uint flags = FileFlagOpenReparsePoint | (isDirectory ? FileFlagBackupSemantics : 0);
+            SafeFileHandle handle = CreateFileW(path, access, FileShareRead, IntPtr.Zero, OpenExisting, flags, IntPtr.Zero);
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                if (error == ErrorFileNotFound || error == ErrorPathNotFound)
+                {
+                    return null;
+                }
+
+                ThrowForWin32(error);
+            }
+
+            return handle;
+        }
+
+        internal static uint GetAttributes(SafeFileHandle handle)
+        {
+            byte[] info = new byte[52];
+            if (!GetFileInformationByHandle(handle, info))
+            {
+                ThrowForWin32(Marshal.GetLastWin32Error());
+            }
+
+            return BitConverter.ToUInt32(info, 0);
+        }
+
+        internal static void DeleteByHandle(SafeFileHandle handle)
+        {
+            byte[] disposition = { 1 };
+            if (!SetFileInformationByHandle(handle, FileDispositionInfoClass, disposition, 1))
+            {
+                ThrowForWin32(Marshal.GetLastWin32Error());
+            }
+        }
+
+        private static void ThrowForWin32(int error)
+        {
+            if (error == ErrorAccessDenied)
+            {
+                throw new UnauthorizedAccessException($"Win32 error {error}");
+            }
+
+            throw new IOException($"Win32 error {error}", unchecked((int)(0x80070000 | (uint)error)));
         }
     }
 
@@ -1245,6 +1772,11 @@ internal static class PluginUninstaller
             return ManagedBundleState.Unknown;
         }
 
+        if (metadata == ProductMetadataState.Malformed && keepUnverifiableMetadata)
+        {
+            return ManagedBundleState.InvalidMetadata;
+        }
+
         if (metadata == ProductMetadataState.Missing && keepUnverifiableMetadata)
         {
             return ManagedBundleState.Unknown;
@@ -1325,13 +1857,13 @@ internal static class PluginUninstaller
             var info = new FileInfo(productFile);
             if ((info.Attributes & FileAttributes.ReparsePoint) != 0 || info.Length > MaxProductFileBytes)
             {
-                return ProductMetadataState.Mismatch;
+                return ProductMetadataState.Malformed;
             }
 
             string json = File.ReadAllText(productFile);
             if (!PluginInventory.TryParseProductFile(json, out string actualSlug, out _))
             {
-                return ProductMetadataState.Mismatch;
+                return ProductMetadataState.Malformed;
             }
 
             return string.Equals(actualSlug, expectedSlug, StringComparison.OrdinalIgnoreCase)
@@ -1455,6 +1987,9 @@ internal static class PluginUninstaller
 
         /// <summary>The folder or metadata could not be read now; keep pending instead of discarding.</summary>
         Unknown,
+
+        /// <summary>The product metadata file exists but is malformed, oversized, or a reparse point.</summary>
+        InvalidMetadata,
     }
 
     private enum BundleLocationState
@@ -1469,6 +2004,7 @@ internal static class PluginUninstaller
         Match,
         Missing,
         Unreadable,
+        Malformed,
         Mismatch,
     }
 
@@ -1479,5 +2015,200 @@ internal static class PluginUninstaller
         PermissionDenied,
         Locked,
         Unknown,
+    }
+}
+
+/// <summary>Evaluation of one pending bundle copy for the administrator removal action (F4/F9).</summary>
+internal sealed class PendingCopyEvaluation
+{
+    /// <summary>Creates a per-copy evaluation.</summary>
+    /// <param name="entry">Pending queue entry.</param>
+    /// <param name="displayName">Safe folder basename shown in UI (never an absolute path).</param>
+    /// <param name="canElevate">Whether the administrator helper may be offered for this copy.</param>
+    /// <param name="isRefused">Whether this copy is refused because of missing/invalid identity or scope.</param>
+    /// <param name="statusMessage">Display-ready pt-BR reason or instruction for this copy.</param>
+    public PendingCopyEvaluation(
+        PendingUninstallEntry entry,
+        string displayName,
+        bool canElevate,
+        bool isRefused,
+        string statusMessage)
+    {
+        Entry = entry;
+        DisplayName = displayName;
+        CanElevate = canElevate;
+        IsRefused = isRefused;
+        StatusMessage = statusMessage;
+    }
+
+    /// <summary>Pending queue entry.</summary>
+    public PendingUninstallEntry Entry { get; }
+
+    /// <summary>Safe folder basename (e.g. <c>Sample.bundle</c>).</summary>
+    public string DisplayName { get; }
+
+    /// <summary>Whether the administrator action is currently available for this copy.</summary>
+    public bool CanElevate { get; }
+
+    /// <summary>Whether this copy was refused by the path/identity guard.</summary>
+    public bool IsRefused { get; }
+
+    /// <summary>Display-ready pt-BR reason or next action for this copy.</summary>
+    public string StatusMessage { get; }
+}
+
+/// <summary>
+/// Evaluates every pending copy of a product independently so one unrecoverable or refused copy
+/// never blocks the administrator action on another valid copy of the same product (F4/F9).
+/// </summary>
+internal static class PendingElevationSelector
+{
+    /// <summary>
+    /// Evaluates each pending entry against <paramref name="machineRoot"/> and helper availability.
+    /// </summary>
+    /// <param name="entries">Pending entries for one product.</param>
+    /// <param name="machineRoot">Fixed machine <c>ApplicationPlugins</c> root.</param>
+    /// <param name="helperAvailable">Whether the Windows PowerShell helper is available.</param>
+    /// <returns>One evaluation per non-null entry, in input order.</returns>
+    internal static IReadOnlyList<PendingCopyEvaluation> Evaluate(
+        IEnumerable<PendingUninstallEntry>? entries,
+        string machineRoot,
+        bool helperAvailable)
+    {
+        var result = new List<PendingCopyEvaluation>();
+        if (entries == null)
+        {
+            return result;
+        }
+
+        foreach (var entry in entries)
+        {
+            if (entry == null)
+            {
+                continue;
+            }
+
+            string displayName = SafeFolderName(entry.BundlePath);
+            string? normalizedReason = PendingUninstallReasons.Normalize(entry.Reason);
+            bool pathEligible = ElevatedBundleRemover.CanElevate(entry, machineRoot);
+
+            if (!pathEligible)
+            {
+                result.Add(new PendingCopyEvaluation(
+                    entry,
+                    displayName,
+                    canElevate: false,
+                    isRefused: normalizedReason == PendingUninstallReasons.Rejected,
+                    statusMessage: PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, elevationAvailable: false)));
+                continue;
+            }
+
+            if (normalizedReason == PendingUninstallReasons.Rejected ||
+                HasUnrecoverableIdentity(entry, machineRoot))
+            {
+                result.Add(new PendingCopyEvaluation(
+                    entry,
+                    displayName,
+                    canElevate: false,
+                    isRefused: true,
+                    statusMessage: PendingUninstallMessages.Describe(PendingUninstallReasons.Rejected, entry.ManifestRemoved, elevationAvailable: false)));
+                continue;
+            }
+
+            if (!helperAvailable)
+            {
+                result.Add(new PendingCopyEvaluation(
+                    entry,
+                    displayName,
+                    canElevate: false,
+                    isRefused: false,
+                    statusMessage: PendingUninstallMessages.HelperUnavailable));
+                continue;
+            }
+
+            result.Add(new PendingCopyEvaluation(
+                entry,
+                displayName,
+                canElevate: true,
+                isRefused: false,
+                statusMessage: PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, elevationAvailable: true)));
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Picks the first actionable copy that can be elevated, skipping any refused or non-elevatable copies.
+    /// </summary>
+    /// <param name="evaluations">Evaluations from <see cref="Evaluate"/>.</param>
+    /// <returns>The first actionable evaluation, or <c>null</c> when none can be elevated.</returns>
+    internal static PendingCopyEvaluation? SelectNextActionable(IReadOnlyList<PendingCopyEvaluation>? evaluations)
+    {
+        if (evaluations == null)
+        {
+            return null;
+        }
+
+        for (int i = 0; i < evaluations.Count; i++)
+        {
+            if (evaluations[i].CanElevate)
+            {
+                return evaluations[i];
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> only when we can positively observe that the machine bundle has no valid
+    /// <c>NodeAec.product.json</c> identity (missing or malformed/mismatched). An unreadable file
+    /// (ACL denial) returns <c>false</c> so the administrator helper can still be invoked to read it.
+    /// </summary>
+    private static bool HasUnrecoverableIdentity(PendingUninstallEntry entry, string machineRoot)
+    {
+        try
+        {
+            string productFile = Path.Combine(entry.BundlePath, PluginInventory.ProductFileName);
+            PathState fileState = PathProbe.ObserveFile(productFile);
+            if (fileState == PathState.Missing)
+            {
+                return true;
+            }
+
+            if (fileState == PathState.Unknown)
+            {
+                // Unreadable under current token: administrator helper may be able to read it.
+                return false;
+            }
+
+            PluginUninstaller.ManagedBundleState probe =
+                PluginUninstaller.ProbeManagedBundleForSlug(entry.BundlePath, entry.Slug, new[] { machineRoot });
+            return probe == PluginUninstaller.ManagedBundleState.NotManaged ||
+                   probe == PluginUninstaller.ManagedBundleState.InvalidMetadata;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string SafeFolderName(string? path)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return "(bundle)";
+            }
+
+            string trimmed = path!.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, '\\', '/');
+            string? name = Path.GetFileName(trimmed);
+            return string.IsNullOrEmpty(name) ? "(bundle)" : name!;
+        }
+        catch
+        {
+            return "(bundle)";
+        }
     }
 }
