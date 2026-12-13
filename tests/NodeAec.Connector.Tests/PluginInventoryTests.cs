@@ -485,7 +485,120 @@ public class PluginInventoryTests : IDisposable
         var fresh = found.Single(b => b.BundlePath.EndsWith("New.bundle"));
         var old = found.Single(b => b.BundlePath.EndsWith("Old.bundle"));
         Assert.Null(broken.ProductSlug);
+        Assert.True(broken.HasInvalidProductFile);
         Assert.Equal(("novo", "1.2.0", "Novo"), (fresh.ProductSlug, fresh.Version, fresh.DisplayName));
         Assert.Equal((null, "0.2.0", "Antigo"), (old.ProductSlug, old.Version, old.DisplayName));
+        Assert.False(old.HasInvalidProductFile);
+    }
+
+    [Fact]
+    public void HasRemainingCopy_DetectsCompatibleLegacyOrInvalidMetadata_AndIgnoresOtherProducts()
+    {
+        var otherProduct = new InstalledBundle
+        {
+            ProductSlug = "outro-plugin",
+            DisplayName = "Outro Plugin",
+            Version = "1.0.0",
+            BundlePath = "/plugins/Outro.bundle",
+        };
+        var unrelatedLegacy = new InstalledBundle
+        {
+            ProductSlug = null,
+            DisplayName = "Autodesk BIM 360",
+            Version = "2.0.0",
+            BundlePath = "/plugins/Autodesk.bundle",
+        };
+        var compatibleLegacy = new InstalledBundle
+        {
+            ProductSlug = null,
+            DisplayName = "Cota Fachada",
+            Version = "0.3.0",
+            BundlePath = "/plugins/CotaFachadaLegacy.bundle",
+        };
+        var invalidMetadata = new InstalledBundle
+        {
+            ProductSlug = null,
+            HasInvalidProductFile = true,
+            DisplayName = "Broken",
+            BundlePath = "/plugins/Broken.bundle",
+        };
+
+        // Positive control: another slug and an unrelated third-party legacy bundle do not block success.
+        Assert.False(PluginInventory.HasRemainingCopy(
+            new[] { otherProduct, unrelatedLegacy },
+            Array.Empty<PendingUninstallEntry>(),
+            "cota-fachada",
+            scanCompleted: true,
+            productName: "Cota Fachada"));
+
+        // Compatible legacy copy (matching DisplayName, no slug) prevents false success.
+        Assert.True(PluginInventory.HasRemainingCopy(
+            new[] { otherProduct, compatibleLegacy },
+            Array.Empty<PendingUninstallEntry>(),
+            "cota-fachada",
+            scanCompleted: true,
+            productName: "Cota Fachada"));
+
+        // Bundle with present-but-invalid NodeAec.product.json is inconclusive and prevents false success.
+        Assert.True(PluginInventory.HasRemainingCopy(
+            new[] { otherProduct, invalidMetadata },
+            Array.Empty<PendingUninstallEntry>(),
+            "cota-fachada",
+            scanCompleted: true,
+            productName: "Cota Fachada"));
+    }
+
+    [Fact]
+    public void AttachPendingUninstalls_FiltersInvalidAndConnectorWhileKeepingValidPartnerEntry()
+    {
+        var pending = new[]
+        {
+            new PendingUninstallEntry { Slug = "nodeaec-connector", BundlePath = "/plugins/Connector.bundle" },
+            new PendingUninstallEntry { Slug = "../escape", BundlePath = "/plugins/Bad.bundle" },
+            new PendingUninstallEntry { Slug = "cota-fachada", BundlePath = "/plugins/CotaFachada.bundle" },
+        };
+
+        var rows = PluginInventory.AttachPendingUninstalls(Array.Empty<PluginRow>(), pending, "nodeaec-connector");
+
+        var survived = Assert.Single(rows);
+        Assert.Equal("cota-fachada", survived.Slug);
+        Assert.NotNull(survived.PendingUninstall);
+    }
+
+    [Fact]
+    public void ScanWithStatus_UnreadableRoot_DoesNotLogAbsoluteRootPathOrUsername()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        const string secretUser = "usuario-perfil-privado-f10";
+        string profileDir = Path.Combine(_root, "Users", secretUser, "AppData", "Roaming", "Autodesk", "ApplicationPlugins");
+        Directory.CreateDirectory(profileDir);
+
+        UnixFileMode originalMode = File.GetUnixFileMode(profileDir);
+        File.SetUnixFileMode(profileDir, UnixFileMode.None);
+        try
+        {
+            string defaultLog = NodeAec.Connector.Diagnostics.ConnectorLog.GetLogFilePath();
+            long beforeLength = File.Exists(defaultLog) ? new FileInfo(defaultLog).Length : 0;
+
+            var (_, completed) = InstalledBundleScanner.ScanWithStatus(new[] { profileDir });
+            Assert.False(completed);
+
+            Assert.True(File.Exists(defaultLog));
+            using var fs = new FileStream(defaultLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            fs.Seek(beforeLength, SeekOrigin.Begin);
+            using var reader = new StreamReader(fs);
+            string appended = reader.ReadToEnd();
+            Assert.Contains("pasta de plugins", appended, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(secretUser, appended, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(profileDir, appended, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            File.SetUnixFileMode(profileDir, originalMode);
+        }
     }
 }

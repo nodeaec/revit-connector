@@ -392,21 +392,123 @@ public class PluginUninstallerTests : IDisposable
 
         string machine = NewRoot("machine");
         string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
-        File.WriteAllText(Path.Combine(bundle, "locked-file.dll"), "in use");
-        UnixFileMode originalMode = File.GetUnixFileMode(bundle);
-        File.SetUnixFileMode(bundle, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+        // Keep the bundle root writable so PackageContents.xml IS deleted (proving real partial
+        // deletion), while a read-only Contents subdirectory blocks full cleanup.
+        string lockedSubdir = Path.Combine(bundle, "Contents");
+        Directory.CreateDirectory(lockedSubdir);
+        string lockedDll = Path.Combine(lockedSubdir, "locked-file.dll");
+        File.WriteAllText(lockedDll, "in use");
+        UnixFileMode originalSubdirMode = File.GetUnixFileMode(lockedSubdir);
+        File.SetUnixFileMode(lockedSubdir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
         try
         {
             var result = PluginUninstaller.Uninstall(SampleSlug, new[] { machine }, _pendingFile);
 
             Assert.NotEqual(UninstallOutcome.Removed, result.Outcome);
+            // Proof of partial deletion: manifest was actually removed before payload deletion failed.
+            Assert.False(File.Exists(Path.Combine(bundle, PackageContentsFileName)));
+            // Proof of retention: locked file remains and product metadata is preserved.
+            Assert.True(File.Exists(lockedDll));
             Assert.True(File.Exists(Path.Combine(bundle, PluginInventory.ProductFileName)));
-            Assert.True(File.Exists(_pendingFile));
+            var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+            Assert.True(entry.ManifestRemoved);
         }
         finally
         {
-            File.SetUnixFileMode(bundle, originalMode);
+            File.SetUnixFileMode(lockedSubdir, originalSubdirMode);
         }
+    }
+
+    [Fact]
+    public void ReplayPending_InterleavedAddBySecondInstance_PreservesConcurrentEntry()
+    {
+        string machine = NewRoot("machine");
+        string bundleX = CreateBundle(machine, "BundleX.bundle", ProductJson(SampleSlug));
+        string bundleY = CreateBundle(machine, "BundleY.bundle", ProductJson(OtherSlug));
+        SavePending(Pending(SampleSlug, bundleX));
+
+        // Simulate Instance A replaying [X] while Instance B concurrently adds [Y] to the same queue file.
+        var result = PluginUninstaller.ReplayPending(
+            new[] { machine },
+            _pendingFile,
+            deleteDirectory: dir =>
+            {
+                Directory.Delete(dir, recursive: true);
+                bool addedByB = PendingUninstallStore.Add(_pendingFile, new[] { Pending(OtherSlug, bundleY) });
+                Assert.True(addedByB);
+            });
+
+        Assert.Equal(1, result.Removed);
+        Assert.Equal(1, result.StillPending);
+        Assert.False(Directory.Exists(bundleX));
+        var remaining = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.Equal(OtherSlug, remaining.Slug);
+        Assert.Equal(bundleY, remaining.BundlePath);
+    }
+
+    [Fact]
+    public void PendingUninstallStore_Update_DoesNotReintroduceRemovedEntryWhenFolderMissing()
+    {
+        string machine = NewRoot("machine");
+        string missing = Path.Combine(machine, "AlreadyGone.bundle");
+        var stale = Pending(SampleSlug, missing);
+
+        Assert.True(PendingUninstallStore.Update(_pendingFile, stale, addIfMissing: true));
+        Assert.Empty(PendingUninstallStore.Load(_pendingFile));
+    }
+
+    [Fact]
+    public void PendingUninstallStore_CorruptFile_ReturnsFailedAndAddDoesNotOverwrite()
+    {
+        const string corrupt = "{not-valid-json";
+        File.WriteAllText(_pendingFile, corrupt);
+
+        bool loaded = PendingUninstallStore.TryLoad(_pendingFile, out var status, out var entries);
+        Assert.False(loaded);
+        Assert.Equal(PendingUninstallLoadStatus.Failed, status);
+        Assert.Empty(entries);
+
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        bool added = PendingUninstallStore.Add(_pendingFile, new[] { Pending(SampleSlug, bundle) });
+
+        Assert.False(added);
+        Assert.Equal(corrupt, File.ReadAllText(_pendingFile));
+    }
+
+    [Fact]
+    public void ReplayPending_MalformedProductMetadata_KeepsEntryAsRejectedInsteadOfSilentlyDiscarding()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Broken.bundle", "{malformed-json");
+        SavePending(Pending(SampleSlug, bundle));
+
+        var result = PluginUninstaller.ReplayPending(new[] { machine }, _pendingFile);
+
+        Assert.Equal(0, result.Removed);
+        Assert.Equal(1, result.StillPending);
+        Assert.Equal(0, result.Discarded);
+        var entry = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.Equal(PendingUninstallReasons.Rejected, entry.Reason);
+    }
+
+    [Fact]
+    public void TryRestoreProductFile_RefusesToOverwriteExistingFileOrReparsePoint()
+    {
+        string machine = NewRoot("machine");
+        string bundle = CreateBundle(machine, "Sample.bundle", ProductJson(SampleSlug));
+        string productFile = Path.Combine(bundle, PluginInventory.ProductFileName);
+        string original = File.ReadAllText(productFile);
+
+        // Existing substitute file must never be overwritten (CreateNew).
+        Assert.False(PluginUninstaller.TryRestoreProductFile(bundle, productFile, "{\"productSlug\":\"evil\",\"version\":\"9.9.9\"}"));
+        Assert.Equal(original, File.ReadAllText(productFile));
+
+        // Missing file inside a real directory is restored cleanly.
+        File.Delete(productFile);
+        Assert.True(PluginUninstaller.TryRestoreProductFile(bundle, productFile, original));
+        Assert.Equal(original, File.ReadAllText(productFile));
     }
 
     /// <summary>Payload deletion stops if identity is lost after the initial bundle check.</summary>

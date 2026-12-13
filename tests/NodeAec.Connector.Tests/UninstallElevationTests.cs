@@ -183,8 +183,10 @@ public class UninstallElevationTests : IDisposable
         Assert.True(slugIndex >= 0, "The elevated script must revalidate the expected product slug.");
         Assert.True(manifestIndex > slugIndex, "The slug must be validated before the manifest is deleted.");
         Assert.True(payloadIndex > manifestIndex, "The manifest must be deleted before payload cleanup.");
-        Assert.Contains("ReparsePoint", script);
+        Assert.Contains("0x400", script);
         Assert.Contains("CreateFileW", script);
+        Assert.Contains("GetFileInformationByHandle", script);
+        Assert.Contains("SetFileInformationByHandle", script);
         Assert.Contains("CommonApplicationData", script);
         Assert.Contains("NodeAec.product.json", script);
         Assert.Contains("$metadataStream", script);
@@ -192,25 +194,37 @@ public class UninstallElevationTests : IDisposable
         Assert.Contains("0x00200000", script);
     }
 
-    /// <summary>After releasing the target guard, the helper can only remove the directory entry.</summary>
+    /// <summary>The helper deletes by handle via SetFileInformationByHandle and never writes through a released path.</summary>
     [Fact]
     public void BuildScript_DoesNotWriteThroughTheReleasedBundlePath()
     {
         string script = ElevatedBundleRemover.BuildScript(Path.Combine(_machineRoot, "Sample.bundle"), SampleSlug);
 
         Assert.DoesNotContain("WriteAllText", script);
-        Assert.Contains("[IO.Directory]::Delete($full, $false)", script);
+        Assert.DoesNotContain("[IO.Directory]::Delete($full, $false)", script);
+        Assert.Contains("Delete-ByHandle $targetGuard", script);
+        Assert.Contains("SetFileInformationByHandle", script);
     }
 
     [Fact]
     public void FindWindowsPowerShellPath_IsNotResolvedFromPath()
     {
-        if (OperatingSystem.IsWindows())
-        {
-            return; // covered by the in-Revit smoke test on the target host.
-        }
+        string fakeWindows = Path.Combine(_root, "FakeWindows");
+        string expectedExe = Path.Combine(fakeWindows, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(expectedExe)!);
+        File.WriteAllText(expectedExe, "stub");
 
-        Assert.Null(ElevatedBundleRemover.FindWindowsPowerShellPath());
+        // Positive control: resolves strictly under the provided Windows directory when on Windows.
+        Assert.Equal(expectedExe, ElevatedBundleRemover.FindWindowsPowerShellPath(fakeWindows, isWindows: true));
+        // Missing executable under another root returns null (never falls back to PATH).
+        Assert.Null(ElevatedBundleRemover.FindWindowsPowerShellPath(Path.Combine(_root, "EmptyWindows"), isWindows: true));
+        // Non-Windows always returns null.
+        Assert.Null(ElevatedBundleRemover.FindWindowsPowerShellPath(fakeWindows, isWindows: false));
+
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Null(ElevatedBundleRemover.FindWindowsPowerShellPath());
+        }
     }
 
     // ---------- Success only when observed ----------
@@ -281,9 +295,137 @@ public class UninstallElevationTests : IDisposable
             "/test/powershell.exe",
             _ => 11,
             _ => PathState.Missing,
-            _ => PathState.Present);
+            _ => PathState.Missing);
 
         Assert.Equal(ElevatedRemovalOutcome.Removed, result.Outcome);
+    }
+
+    [Fact]
+    public void RemoveForTests_FolderMissingButManifestPresent_IsInconsistentFailure()
+    {
+        string bundle = CreateBundle();
+
+        var result = ElevatedBundleRemover.RemoveForTests(
+            bundle,
+            SampleSlug,
+            _machineRoot,
+            "/test/powershell.exe",
+            _ => 0,
+            _ => PathState.Missing,
+            _ => PathState.Present);
+
+        Assert.Equal(ElevatedRemovalOutcome.Failed, result.Outcome);
+        Assert.Equal(ElevatedRemovalBlockReason.Unknown, result.BlockReason);
+    }
+
+    [Fact]
+    public void RemoveForTests_Exit20_ReportsRejectedScopeOrIdentity()
+    {
+        string bundle = CreateBundle();
+
+        var result = ElevatedBundleRemover.RemoveForTests(
+            bundle,
+            SampleSlug,
+            _machineRoot,
+            "/test/powershell.exe",
+            _ => 20,
+            _ => PathState.Present,
+            _ => PathState.Present);
+
+        Assert.Equal(ElevatedRemovalOutcome.Rejected, result.Outcome);
+        Assert.Equal(ElevatedRemovalBlockReason.Rejected, result.BlockReason);
+    }
+
+    [Fact]
+    public void RemoveForTests_Exit15_ReportsUnknownNotLocked()
+    {
+        string bundle = CreateBundle();
+
+        var result = ElevatedBundleRemover.RemoveForTests(
+            bundle,
+            SampleSlug,
+            _machineRoot,
+            "/test/powershell.exe",
+            _ => 15,
+            _ => PathState.Present,
+            _ => PathState.Present);
+
+        Assert.Equal(ElevatedRemovalOutcome.Blocked, result.Outcome);
+        Assert.Equal(ElevatedRemovalBlockReason.Unknown, result.BlockReason);
+    }
+
+    [Fact]
+    public void RemoveForTests_HelperStillRunning_ReturnsInProgressWithCompletionTask()
+    {
+        string bundle = CreateBundle();
+        var tcs = new System.Threading.Tasks.TaskCompletionSource<bool>();
+
+        var result = ElevatedBundleRemover.RemoveForTests(
+            bundle,
+            SampleSlug,
+            _machineRoot,
+            "/test/powershell.exe",
+            _ => throw new ElevatedBundleRemover.HelperStillRunningException("still running", tcs.Task),
+            _ => PathState.Present,
+            _ => PathState.Present);
+
+        Assert.Equal(ElevatedRemovalOutcome.InProgress, result.Outcome);
+        Assert.Equal(ElevatedRemovalBlockReason.InProgress, result.BlockReason);
+        Assert.Same(tcs.Task, result.CompletionTask);
+    }
+
+    [Fact]
+    public void PendingElevationSelector_FirstCopyRefused_SelectsSecondValidCopyAndExecutesHelper()
+    {
+        string refusedBundle = Path.Combine(_machineRoot, "First-Broken.bundle");
+        Directory.CreateDirectory(refusedBundle);
+        File.WriteAllText(Path.Combine(refusedBundle, "Plugin.dll"), "payload-without-metadata");
+
+        string validBundle = CreateBundle("Second-Valid.bundle");
+        var entries = new[]
+        {
+            Pending(refusedBundle),
+            Pending(validBundle),
+        };
+
+        var evaluations = PendingElevationSelector.Evaluate(entries, _machineRoot, helperAvailable: true);
+
+        Assert.Equal(2, evaluations.Count);
+        Assert.False(evaluations[0].CanElevate);
+        Assert.True(evaluations[0].IsRefused);
+        Assert.Contains("recusada", evaluations[0].StatusMessage, StringComparison.OrdinalIgnoreCase);
+
+        Assert.True(evaluations[1].CanElevate);
+        Assert.False(evaluations[1].IsRefused);
+
+        var selected = PendingElevationSelector.SelectNextActionable(evaluations);
+        Assert.NotNull(selected);
+        Assert.Equal(validBundle, selected!.Entry.BundlePath);
+
+        string? launchedFor = null;
+        var removal = ElevatedBundleRemover.RemoveForTests(
+            selected.Entry.BundlePath,
+            selected.Entry.Slug,
+            _machineRoot,
+            "/test/powershell.exe",
+            _ => { launchedFor = selected.Entry.BundlePath; return 0; },
+            _ => PathState.Missing,
+            _ => PathState.Missing);
+
+        Assert.Equal(ElevatedRemovalOutcome.Removed, removal.Outcome);
+        Assert.Equal(validBundle, launchedFor);
+    }
+
+    [Fact]
+    public void PendingElevationSelector_HelperUnavailable_DisablesElevationWithDistinctMessage()
+    {
+        string validBundle = CreateBundle();
+        var evaluations = PendingElevationSelector.Evaluate(new[] { Pending(validBundle) }, _machineRoot, helperAvailable: false);
+
+        var eval = Assert.Single(evaluations);
+        Assert.False(eval.CanElevate);
+        Assert.False(eval.IsRefused);
+        Assert.Equal(PendingUninstallMessages.HelperUnavailable, eval.StatusMessage);
     }
 
     [Fact]
@@ -390,14 +532,37 @@ public class UninstallElevationTests : IDisposable
     }
 
     [Fact]
-    public void ReplayPendingSource_DoesNotContainElevationCalls()
+    public void ReplayPending_NeverInvokesElevatedLauncher_WhileManualRouteDoes()
     {
-        string source = File.ReadAllText(Path.Combine(FindRepositoryRoot(), "src/NodeAec.Connector/Plugins/PluginUninstaller.cs"));
+        string bundle = CreateBundle();
+        int launchCount = 0;
+        Func<ProcessStartInfo, int> observer = _ =>
+        {
+            launchCount++;
+            return 0;
+        };
 
-        Assert.DoesNotContain("runas", source, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("EncodedCommand", source, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("Process.Start", source, StringComparison.OrdinalIgnoreCase);
-        Assert.DoesNotContain("ElevatedBundleRemover.Remove", source, StringComparison.OrdinalIgnoreCase);
+        // Positive control: the explicit manual administrator route invokes the launcher.
+        var manual = ElevatedBundleRemover.RemoveForTests(
+            bundle,
+            SampleSlug,
+            _machineRoot,
+            "/test/powershell.exe",
+            observer,
+            _ => PathState.Present,
+            _ => PathState.Present);
+        Assert.Equal(1, launchCount);
+        Assert.Equal(ElevatedRemovalOutcome.Blocked, manual.Outcome);
+
+        // Replay route: even on a permission failure, startup replay never elevates.
+        PendingUninstallStore.Save(_pendingFile, new[] { Pending(bundle) });
+        var replay = PluginUninstaller.ReplayPending(
+            new[] { _machineRoot },
+            _pendingFile,
+            deleteDirectory: _ => throw new UnauthorizedAccessException("ACL denied"));
+
+        Assert.Equal(1, launchCount); // zero launches added by ReplayPending
+        Assert.Equal(1, replay.StillPending);
     }
 
     // ---------- Pending store reconciliation ----------
@@ -405,19 +570,29 @@ public class UninstallElevationTests : IDisposable
     [Fact]
     public void Reconcile_DropsResolvedFolderAndKeepsUnknownOrExisting()
     {
-        string existing = CreateBundle();
+        string existing = CreateBundle("Existing.bundle");
+        string unknown = CreateBundle("Unknown.bundle");
         string missing = Path.Combine(_machineRoot, "Gone.bundle");
         PendingUninstallStore.Save(_pendingFile, new[]
         {
             Pending(existing),
+            Pending(unknown),
             Pending(missing),
         });
 
-        var kept = PendingUninstallStore.Reconcile(_pendingFile);
+        var (kept, loadedCleanly) = PendingUninstallStore.ReconcileWithStatus(_pendingFile, path =>
+        {
+            if (string.Equals(path, existing, StringComparison.OrdinalIgnoreCase)) return PathState.Present;
+            if (string.Equals(path, unknown, StringComparison.OrdinalIgnoreCase)) return PathState.Unknown;
+            return PathState.Missing;
+        });
 
-        Assert.Single(kept);
-        Assert.Equal(existing, kept[0].BundlePath);
-        Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.True(loadedCleanly);
+        Assert.Equal(2, kept.Count);
+        Assert.Contains(kept, e => e.BundlePath == existing);
+        Assert.Contains(kept, e => e.BundlePath == unknown);
+        Assert.DoesNotContain(kept, e => e.BundlePath == missing);
+        Assert.Equal(2, PendingUninstallStore.Load(_pendingFile).Count);
     }
 
     [Fact]
@@ -446,16 +621,5 @@ public class UninstallElevationTests : IDisposable
         Assert.Null(entry.Reason);
         Assert.False(entry.ManifestRemoved);
         Assert.Equal(2, entry.Attempts);
-    }
-
-    private static string FindRepositoryRoot()
-    {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "NodeAec.Connector.sln")))
-        {
-            dir = dir.Parent;
-        }
-
-        return dir?.FullName ?? throw new DirectoryNotFoundException("Raiz do repositório não encontrada.");
     }
 }
