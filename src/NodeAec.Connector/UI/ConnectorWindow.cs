@@ -101,10 +101,15 @@ public class ConnectorWindow : Window
     /// <summary>Fixed machine ApplicationPlugins root; the only folder the elevated helper may touch.</summary>
     private readonly string _machinePluginsRoot = ElevatedBundleRemover.MachineRoot();
 
+    /// <summary>Whether the OS Windows PowerShell helper executable is available on this machine.</summary>
+    private readonly bool _elevationHelperAvailable = ElevatedBundleRemover.IsHelperAvailable();
+
     private readonly Dictionary<string, TextBlock> _rowDetailBlocks = new(StringComparer.OrdinalIgnoreCase);
     private bool _installBusy;
+    private bool _elevatedRemovalInProgress;
     private bool _fetchingReleases;
     private LatestReleaseInfo? _latestRelease;
+    private bool IsOperationBusy => _installBusy || _elevatedRemovalInProgress;
 
     public ConnectorWindow()
     {
@@ -883,10 +888,14 @@ public class ConnectorWindow : Window
                             !_installsStarted.Contains(item.Slug) &&
                             !isPendingUninstall;
 
-        PendingUninstallEntry? elevationCandidate = isPendingUninstall
-            ? pendingForSlug!.FirstOrDefault(entry => ElevatedBundleRemover.CanElevate(entry, _machinePluginsRoot))
+        IReadOnlyList<PendingCopyEvaluation> pendingEvaluations = isPendingUninstall
+            ? PendingElevationSelector.Evaluate(pendingForSlug, _machinePluginsRoot, _elevationHelperAvailable)
+            : Array.Empty<PendingCopyEvaluation>();
+        PendingCopyEvaluation? singleElevationCandidate = pendingEvaluations.Count == 1 && pendingEvaluations[0].CanElevate
+            ? pendingEvaluations[0]
             : null;
-        bool canElevate = elevationCandidate != null;
+        bool canElevateSingle = singleElevationCandidate != null;
+        bool showPerCopyList = pendingEvaluations.Count > 1;
 
         var row = new Grid { MinHeight = PluginRowHeight, Margin = new Thickness(0, 6, 0, 6) };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -894,6 +903,10 @@ public class ConnectorWindow : Window
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        if (showPerCopyList)
+        {
+            row.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        }
 
         var nameBlock = new TextBlock
         {
@@ -941,9 +954,17 @@ public class ConnectorWindow : Window
         // A pending uninstall always explains the remaining step, even if a stale install
         // status survived in this window.
         bool hasStatus = _installStatus.TryGetValue(item.Slug, out var status);
-        string detailText = isPendingUninstall
-            ? PendingUninstallMessages.Describe(pendingForSlug, canElevate)
-            : hasStatus ? status.Text : detail;
+        string detailText;
+        if (isPendingUninstall)
+        {
+            detailText = pendingEvaluations.Count == 1
+                ? pendingEvaluations[0].StatusMessage
+                : $"{pendingEvaluations.Count} cópias pendentes de remoção. Selecione a cópia abaixo:";
+        }
+        else
+        {
+            detailText = hasStatus ? status.Text : detail;
+        }
         Color detailColor = isPendingUninstall || (hasStatus && status.IsError)
             ? UiTheme.Warning
             : hasStatus ? UiTheme.Primary : UiTheme.TextSecondary;
@@ -962,7 +983,7 @@ public class ConnectorWindow : Window
         row.Children.Add(detailBlock);
         _rowDetailBlocks[item.Slug] = detailBlock;
 
-        if (action != PluginAction.None || canUninstall || canElevate)
+        if (action != PluginAction.None || canUninstall || canElevateSingle)
         {
             var buttons = new StackPanel
             {
@@ -980,7 +1001,7 @@ public class ConnectorWindow : Window
                 btnAction.FontSize = 11;
                 btnAction.Padding = new Thickness(10, 3, 10, 3);
                 btnAction.Margin = new Thickness(0);
-                btnAction.IsEnabled = !_installBusy;
+                btnAction.IsEnabled = !IsOperationBusy;
                 btnAction.Click += async (s, e) => await WindowHandlerGuard.RunAsync(() => HandleInstallPluginAsync(item, action), ReportHandlerError);
                 buttons.Children.Add(btnAction);
             }
@@ -992,13 +1013,14 @@ public class ConnectorWindow : Window
                 btnUninstall.FontSize = 11;
                 btnUninstall.Padding = new Thickness(10, 3, 10, 3);
                 btnUninstall.Margin = action != PluginAction.None ? new Thickness(6, 0, 0, 0) : new Thickness(0);
-                btnUninstall.IsEnabled = !_installBusy;
+                btnUninstall.IsEnabled = !IsOperationBusy;
                 btnUninstall.Click += async (s, e) => await WindowHandlerGuard.RunAsync(() => HandleUninstallPluginAsync(item), ReportHandlerError);
                 buttons.Children.Add(btnUninstall);
             }
 
-            if (canElevate)
+            if (canElevateSingle)
             {
+                var targetEntry = singleElevationCandidate!.Entry;
                 var btnElevate = CreateSecondaryButton("Remover como administrador");
                 btnElevate.Foreground = UiTheme.Brush(UiTheme.Danger);
                 btnElevate.FontSize = 11;
@@ -1006,14 +1028,60 @@ public class ConnectorWindow : Window
                 btnElevate.Margin = action != PluginAction.None || canUninstall
                     ? new Thickness(6, 0, 0, 0)
                     : new Thickness(0);
-                btnElevate.IsEnabled = !_installBusy;
+                btnElevate.IsEnabled = !IsOperationBusy;
                 btnElevate.Click += async (s, e) => await WindowHandlerGuard.RunAsync(
-                    () => HandleElevatedRemoveAsync(item),
+                    () => HandleElevatedRemoveAsync(item, targetEntry),
                     ReportHandlerError);
                 buttons.Children.Add(btnElevate);
             }
 
             row.Children.Add(buttons);
+        }
+
+        if (showPerCopyList)
+        {
+            var copiesPanel = new StackPanel { Margin = new Thickness(0, 6, 4, 2) };
+            foreach (var copy in pendingEvaluations)
+            {
+                var copyGrid = new Grid { Margin = new Thickness(0, 2, 0, 2) };
+                copyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                copyGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var copyText = new TextBlock
+                {
+                    Text = $"{copy.DisplayName}: {copy.StatusMessage}",
+                    FontSize = 11,
+                    Foreground = UiTheme.Brush(copy.IsRefused ? UiTheme.Danger : UiTheme.Warning),
+                    TextWrapping = TextWrapping.Wrap,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                Grid.SetColumn(copyText, 0);
+                copyGrid.Children.Add(copyText);
+
+                if (copy.CanElevate)
+                {
+                    var targetEntry = copy.Entry;
+                    var btnCopyElevate = CreateSecondaryButton("Remover como administrador");
+                    btnCopyElevate.Foreground = UiTheme.Brush(UiTheme.Danger);
+                    btnCopyElevate.FontSize = 11;
+                    btnCopyElevate.Padding = new Thickness(8, 2, 8, 2);
+                    btnCopyElevate.Margin = new Thickness(8, 0, 0, 0);
+                    btnCopyElevate.VerticalAlignment = VerticalAlignment.Center;
+                    btnCopyElevate.IsEnabled = !IsOperationBusy;
+                    btnCopyElevate.Click += async (s, e) => await WindowHandlerGuard.RunAsync(
+                        () => HandleElevatedRemoveAsync(item, targetEntry),
+                        ReportHandlerError);
+                    Grid.SetColumn(btnCopyElevate, 1);
+                    copyGrid.Children.Add(btnCopyElevate);
+                }
+
+                copiesPanel.Children.Add(copyGrid);
+            }
+
+            Grid.SetRow(copiesPanel, 2);
+            Grid.SetColumn(copiesPanel, 0);
+            Grid.SetColumnSpan(copiesPanel, 3);
+            row.Children.Add(copiesPanel);
         }
 
         return new Border
@@ -1040,19 +1108,28 @@ public class ConnectorWindow : Window
     /// </summary>
     private async Task RefreshPluginInventoryAsync()
     {
-        var (bundles, pendingEntries, scanCompleted) = await Task.Run(() =>
+        var (bundles, pendingEntries, pendingLoadedCleanly, scanCompleted) = await Task.Run(() =>
         {
             string pendingFilePath = PendingUninstallStore.DefaultFilePath();
             var scan = InstalledBundleScanner.ScanWithStatus(InstalledBundleScanner.DefaultRoots());
+            var reconciled = PendingUninstallStore.ReconcileWithStatus(pendingFilePath);
             return (
                 Bundles: scan.Bundles,
-                Pending: PendingUninstallStore.Reconcile(pendingFilePath),
+                Pending: reconciled.Entries,
+                PendingLoadedCleanly: reconciled.LoadedCleanly,
                 Completed: scan.Completed);
         }).ConfigureAwait(true);
 
         _installed = bundles;
         _installedScanCompleted = scanCompleted;
-        SetPendingEntries(pendingEntries);
+        if (pendingLoadedCleanly)
+        {
+            SetPendingEntries(pendingEntries);
+        }
+        else
+        {
+            SetFeedback(PendingUninstallMessages.QueueReadFailed, UiTheme.Warning);
+        }
 
         RenderPluginList();
         await FetchPluginReleasesAsync().ConfigureAwait(true);
@@ -1060,18 +1137,20 @@ public class ConnectorWindow : Window
 
     /// <summary>
     /// Whether another copy or pending entry of <paramref name="slug"/> may still be present.
-    /// An incomplete scan counts as "may still be present": an unreadable root or bundle metadata
-    /// is never treated as proof that the product is gone.
+    /// An incomplete scan, a bundle with invalid metadata, or a compatible legacy bundle is
+    /// never treated as proof that the product is gone.
     /// </summary>
     /// <param name="slug">Product slug.</param>
+    /// <param name="productName">Optional display name used to detect compatible legacy bundles.</param>
     /// <returns><c>true</c> when product-level success cannot be announced.</returns>
-    private bool HasRemainingCopy(string slug)
+    private bool HasRemainingCopy(string slug, string? productName = null)
     {
         return PluginInventory.HasRemainingCopy(
             _installed,
             _pendingEntries,
             slug,
-            _installedScanCompleted);
+            _installedScanCompleted,
+            productName);
     }
 
     /// <summary>
@@ -1102,10 +1181,10 @@ public class ConnectorWindow : Window
 
     /// <summary>
     /// Persists the observed outcome of an administrator attempt for one pending entry and keeps
-    /// the in-memory copy in sync. The queue write runs off the WPF thread, serialized by the
-    /// store with startup replay and other writers.
+    /// the in-memory copy in sync. Returns whether the queue file on disk was updated so the caller
+    /// can surface a persistence failure without overwriting it.
     /// </summary>
-    private async Task UpdatePendingEntryAsync(
+    private async Task<bool> UpdatePendingEntryAsync(
         PendingUninstallEntry entry,
         string reason,
         bool manifestRemoved)
@@ -1115,13 +1194,9 @@ public class ConnectorWindow : Window
         entry.Attempts = entry.Attempts == int.MaxValue ? int.MaxValue : entry.Attempts + 1;
 
         string filePath = PendingUninstallStore.DefaultFilePath();
-        bool saved = await Task.Run(() => PendingUninstallStore.Update(filePath, entry)).ConfigureAwait(true);
-        if (!saved)
-        {
-            SetFeedback("A remoção pendente não pôde ser atualizada no disco.", UiTheme.Warning);
-        }
-
+        bool saved = await Task.Run(() => PendingUninstallStore.Update(filePath, entry, addIfMissing: true)).ConfigureAwait(true);
         SetPendingEntries(_pendingEntries);
+        return saved;
     }
 
     /// <summary>
@@ -1263,9 +1338,13 @@ public class ConnectorWindow : Window
             }
         }
 
-        if (_installBusy)
+        if (IsOperationBusy)
         {
-            Report("Aguarde a operação em andamento terminar.", true);
+            Report(
+                _elevatedRemovalInProgress
+                    ? PendingUninstallMessages.InProgress
+                    : "Aguarde a operação em andamento terminar.",
+                true);
             return;
         }
 
@@ -1302,7 +1381,7 @@ public class ConnectorWindow : Window
                 case UninstallOutcome.Removed:
                     _installStatus.Remove(row.Slug);
                     await RefreshPluginInventoryAsync().ConfigureAwait(true);
-                    if (HasRemainingCopy(row.Slug))
+                    if (HasRemainingCopy(row.Slug, row.Name))
                     {
                         SetFeedback(
                             _installedScanCompleted
@@ -1354,10 +1433,10 @@ public class ConnectorWindow : Window
     /// <param name="fallback">Entries returned by an operation that must not disappear.</param>
     private async Task RefreshPendingStateAsync(IReadOnlyList<PendingUninstallEntry>? fallback = null)
     {
-        var entries = await Task.Run(() =>
-            PendingUninstallStore.Reconcile(PendingUninstallStore.DefaultFilePath())).ConfigureAwait(true);
+        var (entries, loadedCleanly) = await Task.Run(() =>
+            PendingUninstallStore.ReconcileWithStatus(PendingUninstallStore.DefaultFilePath())).ConfigureAwait(true);
 
-        var merged = new List<PendingUninstallEntry>(entries);
+        var merged = new List<PendingUninstallEntry>(loadedCleanly ? entries : _pendingEntries);
         if (fallback != null)
         {
             foreach (var candidate in fallback)
@@ -1384,28 +1463,35 @@ public class ConnectorWindow : Window
     }
 
     /// <summary>
-    /// Handles the explicit "Remover como administrador" action: confirms what Windows will ask,
-    /// starts the elevated helper for exactly one validated machine bundle, and persists the
-    /// observed outcome. A UAC cancellation changes nothing. The Connector process (and Revit)
-    /// stays non-elevated; only the fixed PowerShell helper runs elevated, and the bundle is never
-    /// replayed with elevation.
+    /// Handles the explicit "Remover como administrador" action for one specific pending copy:
+    /// confirms what Windows will ask, starts the elevated helper for that validated machine
+    /// bundle, and persists the observed outcome. A UAC cancellation changes nothing. If the
+    /// helper times out without confirmed exit, keeps the panel in the "in progress" state until
+    /// exit is observed.
     /// </summary>
     /// <param name="row">Row whose pending bundle is retried.</param>
-    private async Task HandleElevatedRemoveAsync(PluginRow row)
+    /// <param name="entry">Specific pending bundle copy chosen by the user.</param>
+    private async Task HandleElevatedRemoveAsync(PluginRow row, PendingUninstallEntry entry)
     {
-        if (_installBusy)
+        if (IsOperationBusy)
         {
-            SetFeedback("Aguarde a operação em andamento terminar.", UiTheme.Warning);
+            SetFeedback(
+                _elevatedRemovalInProgress
+                    ? PendingUninstallMessages.InProgress
+                    : "Aguarde a operação em andamento terminar.",
+                UiTheme.Warning);
             return;
         }
 
-        var candidates = (_pendingUninstalls.TryGetValue(row.Slug, out var entries) ? entries : new List<PendingUninstallEntry>())
-            .Where(entry => ElevatedBundleRemover.CanElevate(entry, _machinePluginsRoot))
-            .ToList();
-        PendingUninstallEntry? entry = candidates.FirstOrDefault();
-        if (entry == null)
+        if (!_elevationHelperAvailable)
         {
-            SetFeedback("A remoção como administrador não está disponível para este plugin.", UiTheme.Warning);
+            SetFeedback(PendingUninstallMessages.HelperUnavailable, UiTheme.Warning);
+            return;
+        }
+
+        if (entry == null || !ElevatedBundleRemover.CanElevate(entry, _machinePluginsRoot))
+        {
+            SetFeedback(PendingUninstallMessages.Rejected, UiTheme.Warning);
             return;
         }
 
@@ -1442,35 +1528,103 @@ public class ConnectorWindow : Window
                     }
 
                     await RefreshPluginInventoryAsync().ConfigureAwait(true);
-                    if (HasRemainingCopy(row.Slug))
+                    if (HasRemainingCopy(row.Slug, row.Name))
                     {
-                        SetFeedback(
-                            _installedScanCompleted
-                                ? PendingUninstallMessages.CopyRemovedStillPending
-                                : PendingUninstallMessages.CannotConfirmAllCopies,
-                            UiTheme.Warning);
+                        string msg = _installedScanCompleted
+                            ? PendingUninstallMessages.CopyRemovedStillPending
+                            : PendingUninstallMessages.CannotConfirmAllCopies;
+                        if (!removedFromQueue)
+                        {
+                            msg += " " + PendingUninstallMessages.PersistFailed;
+                        }
+
+                        SetFeedback(msg, UiTheme.Warning);
                         RenderPluginList();
                     }
                     else
                     {
                         _installStatus.Remove(row.Slug);
-                        SetFeedback($"{row.Name} desinstalado deste computador.", UiTheme.Good);
+                        SetFeedback(
+                            removedFromQueue
+                                ? $"{row.Name} desinstalado deste computador."
+                                : $"{row.Name} desinstalado deste computador. {PendingUninstallMessages.PersistFailed}",
+                            removedFromQueue ? UiTheme.Good : UiTheme.Warning);
                     }
 
                     break;
 
                 case ElevatedRemovalOutcome.Disabled:
-                    await UpdatePendingEntryAsync(entry, ReasonForBlock(result.BlockReason), manifestRemoved: true).ConfigureAwait(true);
-                    SetFeedback(PendingUninstallMessages.MachineResidual, UiTheme.Warning);
+                {
+                    bool saved = await UpdatePendingEntryAsync(entry, ReasonForBlock(result.BlockReason), manifestRemoved: true).ConfigureAwait(true);
+                    string msg = saved
+                        ? PendingUninstallMessages.MachineResidual
+                        : PendingUninstallMessages.MachineResidual + " " + PendingUninstallMessages.PersistFailed;
+                    SetFeedback(msg, UiTheme.Warning);
                     RenderPluginList();
                     break;
+                }
 
                 case ElevatedRemovalOutcome.Blocked:
+                {
                     bool manifestRemoved =
                         PathProbe.ObserveFile(Path.Combine(entry.BundlePath, "PackageContents.xml")) == PathState.Missing;
-                    await UpdatePendingEntryAsync(entry, ReasonForBlock(result.BlockReason), manifestRemoved).ConfigureAwait(true);
-                    SetFeedback(PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, elevationAvailable: true), UiTheme.Warning);
+                    bool saved = await UpdatePendingEntryAsync(entry, ReasonForBlock(result.BlockReason), manifestRemoved).ConfigureAwait(true);
+                    string msg = PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, elevationAvailable: _elevationHelperAvailable);
+                    if (!saved)
+                    {
+                        msg += " " + PendingUninstallMessages.PersistFailed;
+                    }
+
+                    SetFeedback(msg, UiTheme.Warning);
                     RenderPluginList();
+                    break;
+                }
+
+                case ElevatedRemovalOutcome.Rejected:
+                {
+                    if (result.BlockReason == ElevatedRemovalBlockReason.HelperUnavailable)
+                    {
+                        SetFeedback(PendingUninstallMessages.HelperUnavailable, UiTheme.Warning);
+                        break;
+                    }
+
+                    bool manifestRemoved =
+                        PathProbe.ObserveFile(Path.Combine(entry.BundlePath, "PackageContents.xml")) == PathState.Missing;
+                    bool saved = await UpdatePendingEntryAsync(entry, PendingUninstallReasons.Rejected, manifestRemoved).ConfigureAwait(true);
+                    string msg = PendingUninstallMessages.Describe(PendingUninstallReasons.Rejected, entry.ManifestRemoved, elevationAvailable: false);
+                    if (!saved)
+                    {
+                        msg += " " + PendingUninstallMessages.PersistFailed;
+                    }
+
+                    SetFeedback(msg, UiTheme.Warning);
+                    RenderPluginList();
+                    break;
+                }
+
+                case ElevatedRemovalOutcome.InProgress:
+                    _elevatedRemovalInProgress = true;
+                    SetFeedback(PendingUninstallMessages.InProgress, UiTheme.Warning);
+                    if (result.CompletionTask != null)
+                    {
+                        _ = result.CompletionTask.ContinueWith(_ =>
+                        {
+                            try
+                            {
+                                Dispatcher.InvokeAsync(async () =>
+                                {
+                                    _elevatedRemovalInProgress = false;
+                                    SetInstallBusy(_installBusy);
+                                    await RefreshPluginInventoryAsync().ConfigureAwait(true);
+                                });
+                            }
+                            catch
+                            {
+                                // Window may already be closed.
+                            }
+                        }, TaskScheduler.Default);
+                    }
+
                     break;
 
                 case ElevatedRemovalOutcome.Cancelled:
@@ -1478,7 +1632,7 @@ public class ConnectorWindow : Window
                     break;
 
                 default:
-                    SetFeedback("Não foi possível remover o plugin como administrador. Tente novamente mais tarde.", UiTheme.Warning);
+                    SetFeedback("Não foi possível confirmar o resultado da remoção como administrador. Verifique o painel e tente novamente.", UiTheme.Warning);
                     break;
             }
         }
@@ -1497,17 +1651,19 @@ public class ConnectorWindow : Window
                 return PendingUninstallReasons.Permission;
             case ElevatedRemovalBlockReason.Locked:
                 return PendingUninstallReasons.Locked;
+            case ElevatedRemovalBlockReason.Rejected:
+                return PendingUninstallReasons.Rejected;
             default:
                 return PendingUninstallReasons.Unknown;
         }
     }
 
-    /// <summary>One install at a time: disables every install button while one runs.</summary>
+    /// <summary>One install/removal at a time: disables every action button while one runs.</summary>
     private void SetInstallBusy(bool busy)
     {
         _installBusy = busy;
-        _btnDownloadInstall.IsEnabled = !busy;
-        _btnCheckUpdates.IsEnabled = !busy;
+        _btnDownloadInstall.IsEnabled = !IsOperationBusy;
+        _btnCheckUpdates.IsEnabled = !IsOperationBusy;
         RenderPluginRows();
     }
 
