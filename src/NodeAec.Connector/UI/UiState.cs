@@ -304,24 +304,38 @@ internal static class UiState
     /// <param name="updatesAvailable">Rows that offer "Atualizar".</param>
     /// <param name="sessionExpired">Whether the user session has expired.</param>
     /// <param name="leaseSyncedInSession">Whether a master entitlements sync succeeded in this Revit session.</param>
+    /// <param name="armedUninstallSlugs">Optional set of product slugs whose pending uninstall is actively armed (counted as "desinstalando", not "desinstalação pendente").</param>
     /// <returns>The summary text.</returns>
     internal static string PluginsSummary(
         IReadOnlyCollection<PluginRow> rows,
         DateTimeOffset now,
         int updatesAvailable = 0,
         bool sessionExpired = false,
-        bool leaseSyncedInSession = true)
+        bool leaseSyncedInSession = true,
+        IReadOnlyCollection<string>? armedUninstallSlugs = null)
     {
-        var tones = rows.Where(r => r != null)
-            .Select(r => RowStatus(r, now, sessionExpired, leaseSyncedInSession).Tone)
+        HashSet<string>? armedSet = armedUninstallSlugs != null && armedUninstallSlugs.Count > 0
+            ? new HashSet<string>(armedUninstallSlugs, StringComparer.OrdinalIgnoreCase)
+            : null;
+        var validRows = rows.Where(r => r != null).ToList();
+        var statuses = validRows
+            .Select(r =>
+            {
+                bool armed = armedSet != null &&
+                             r.PendingUninstall != null &&
+                             !string.IsNullOrWhiteSpace(r.Slug) &&
+                             armedSet.Contains(r.Slug);
+                return (RowStatus(r, now, sessionExpired, leaseSyncedInSession, armedCleanupActive: armed), Armed: armed);
+            })
             .ToList();
-        int notOwned = tones.Count(t => t == PluginTone.NotOwned);
-        int pendingSync = tones.Count(t => t == PluginTone.PendingSync);
-        int sessionExpiredRows = tones.Count(t => t == PluginTone.SessionExpired);
-        int pendingUninstall = tones.Count(t => t == PluginTone.PendingUninstall);
-        int total = tones.Count - notOwned - pendingSync - sessionExpiredRows - pendingUninstall;
-        int expiring = tones.Count(t => t == PluginTone.Expiring);
-        int blocked = tones.Count(t => t == PluginTone.Problem);
+        int notOwned = statuses.Count(s => s.Item1.Tone == PluginTone.NotOwned);
+        int pendingSync = statuses.Count(s => s.Item1.Tone == PluginTone.PendingSync);
+        int sessionExpiredRows = statuses.Count(s => s.Item1.Tone == PluginTone.SessionExpired);
+        int armedUninstalling = statuses.Count(s => s.Item1.Tone == PluginTone.PendingUninstall && s.Armed);
+        int pendingUninstall = statuses.Count(s => s.Item1.Tone == PluginTone.PendingUninstall && !s.Armed);
+        int total = statuses.Count - notOwned - pendingSync - sessionExpiredRows - armedUninstalling - pendingUninstall;
+        int expiring = statuses.Count(s => s.Item1.Tone == PluginTone.Expiring);
+        int blocked = statuses.Count(s => s.Item1.Tone == PluginTone.Problem);
         int usable = total - blocked;
 
         var parts = new List<string>();
@@ -333,6 +347,7 @@ internal static class UiState
             if (blocked > 0) parts.Add(blocked == 1 ? "1 bloqueado" : $"{blocked} bloqueados");
         }
 
+        if (armedUninstalling > 0) parts.Add(armedUninstalling == 1 ? "1 desinstalando" : $"{armedUninstalling} desinstalando");
         if (pendingUninstall > 0) parts.Add(pendingUninstall == 1 ? "1 desinstalação pendente" : $"{pendingUninstall} desinstalações pendentes");
         if (updatesAvailable > 0) parts.Add($"{updatesAvailable} com atualização");
         if (pendingSync > 0) parts.Add(pendingSync == 1 ? "1 aguardando sincronização" : $"{pendingSync} aguardando sincronização");

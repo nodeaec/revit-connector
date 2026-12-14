@@ -106,10 +106,9 @@ public class ConnectorWindow : Window
 
     private readonly Dictionary<string, TextBlock> _rowDetailBlocks = new(StringComparer.OrdinalIgnoreCase);
     private bool _installBusy;
-    private bool _elevatedRemovalInProgress;
     private bool _fetchingReleases;
     private LatestReleaseInfo? _latestRelease;
-    private bool IsOperationBusy => _installBusy || _elevatedRemovalInProgress;
+    private bool IsOperationBusy => _installBusy;
 
     public ConnectorWindow()
     {
@@ -797,13 +796,15 @@ public class ConnectorWindow : Window
 
         bool sessionExpired = _sessionState == SessionState.Expired;
         bool leaseSyncedInSession = !IsLoggedIn || SessionSyncState.HasSyncedInSession;
+        var armedSlugs = CollectArmedUninstallSlugs(now);
         _rows = UiState.PluginsAttentionFirst(rows, now, sessionExpired, leaseSyncedInSession);
         _txtPluginsSummary.Text = UiState.PluginsSummary(
             _rows,
             now,
             PluginInventory.UpdatesAvailable(_rows, _pluginReleases),
             sessionExpired,
-            leaseSyncedInSession);
+            leaseSyncedInSession,
+            armedSlugs);
         _txtPluginsSummary.Visibility = Visibility.Visible;
         _pluginFilter.Visibility = _rows.Count >= UiState.FilterThreshold ? Visibility.Visible : Visibility.Collapsed;
         if (_pluginFilter.Visibility != Visibility.Visible)
@@ -1353,11 +1354,7 @@ public class ConnectorWindow : Window
 
         if (IsOperationBusy)
         {
-            Report(
-                _elevatedRemovalInProgress
-                    ? PendingUninstallMessages.InProgress
-                    : "Aguarde a operação em andamento terminar.",
-                true);
+            Report("Aguarde a operação em andamento terminar.", true);
             return;
         }
 
@@ -1420,6 +1417,11 @@ public class ConnectorWindow : Window
                 case OneClickUninstallOutcome.Armed:
                     // Resident helper is waiting for Revit to close: keep the UI free and show the honest status.
                     _installStatus.Remove(row.Slug);
+                    if (result.RemovedCount > 0)
+                    {
+                        await RefreshPluginInventoryAsync().ConfigureAwait(true);
+                    }
+
                     await RefreshPendingStateAsync(result.PendingEntries).ConfigureAwait(true);
                     SetFeedback(result.Message, UiTheme.Warning);
                     RenderPluginRows();
@@ -1427,6 +1429,11 @@ public class ConnectorWindow : Window
 
                 case OneClickUninstallOutcome.Cancelled:
                     _installStatus.Remove(row.Slug);
+                    if (result.RemovedCount > 0)
+                    {
+                        await RefreshPluginInventoryAsync().ConfigureAwait(true);
+                    }
+
                     await RefreshPendingStateAsync().ConfigureAwait(true);
                     SetFeedback(result.Message, UiTheme.Warning);
                     RenderPluginRows();
@@ -1443,9 +1450,19 @@ public class ConnectorWindow : Window
                     break;
 
                 default:
+                    _installStatus.Remove(row.Slug);
+                    if (result.RemovedCount > 0)
+                    {
+                        await RefreshPluginInventoryAsync().ConfigureAwait(true);
+                    }
+
                     if (result.PendingEntries.Count > 0)
                     {
                         await RefreshPendingStateAsync(result.PendingEntries).ConfigureAwait(true);
+                    }
+                    else if (result.RemovedCount == 0)
+                    {
+                        await RefreshPendingStateAsync().ConfigureAwait(true);
                     }
 
                     SetFeedback(result.Message, UiTheme.Warning);
@@ -1508,11 +1525,7 @@ public class ConnectorWindow : Window
     {
         if (IsOperationBusy)
         {
-            SetFeedback(
-                _elevatedRemovalInProgress
-                    ? PendingUninstallMessages.InProgress
-                    : "Aguarde a operação em andamento terminar.",
-                UiTheme.Warning);
+            SetFeedback("Aguarde a operação em andamento terminar.", UiTheme.Warning);
             return;
         }
 
@@ -1679,12 +1692,37 @@ public class ConnectorWindow : Window
     }
 
     /// <summary>
-    /// Tracks a genuinely hung elevated helper (initial phase timed out without exiting or
-    /// signalling armed) and re-enables actions once the OS process exits.
+    /// Collects product slugs whose pending entries are all currently handled by a live resident
+    /// helper so <see cref="UiState.PluginsSummary"/> counts them as "desinstalando" rather than
+    /// "desinstalação pendente".
+    /// </summary>
+    private IReadOnlyCollection<string> CollectArmedUninstallSlugs(DateTimeOffset now)
+    {
+        var armed = new List<string>();
+        foreach (var pair in _pendingUninstalls)
+        {
+            if (pair.Value == null || pair.Value.Count == 0)
+            {
+                continue;
+            }
+
+            var evals = PendingElevationSelector.Evaluate(pair.Value, _machinePluginsRoot, _elevationHelperAvailable, now);
+            if (evals.Count > 0 && evals.All(e => e.IsArmed))
+            {
+                armed.Add(pair.Key);
+            }
+        }
+
+        return armed;
+    }
+
+    /// <summary>
+    /// Tracks a timed-out elevated helper in the background and refreshes the plugin inventory
+    /// once the OS process exits, without holding <see cref="IsOperationBusy"/> and blocking the
+    /// Connector window indefinitely.
     /// </summary>
     private void TrackHungHelperCompletion(Task? completionTask)
     {
-        _elevatedRemovalInProgress = true;
         SetFeedback(PendingUninstallMessages.InProgress, UiTheme.Warning);
         if (completionTask != null)
         {
@@ -1694,8 +1732,6 @@ public class ConnectorWindow : Window
                 {
                     Dispatcher.InvokeAsync(async () =>
                     {
-                        _elevatedRemovalInProgress = false;
-                        SetInstallBusy(_installBusy);
                         await RefreshPluginInventoryAsync().ConfigureAwait(true);
                     });
                 }
