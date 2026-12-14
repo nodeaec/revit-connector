@@ -85,8 +85,11 @@ internal static class UiState
     /// <summary>Row status label for an installed plugin absent from a non-authoritative local lease.</summary>
     internal const string PendingSyncRowText = "Licença não sincronizada";
 
-    /// <summary>Row status label for a bundle whose removal is pending (permission or lock).</summary>
+    /// <summary>Row status label for a bundle whose removal is pending recovery (permission, lock, or dead helper).</summary>
     internal const string PendingUninstallRowText = "Desinstalação pendente";
+
+    /// <summary>Row status label for a bundle whose manifest was removed and resident cleanup is armed.</summary>
+    internal const string UninstallingRowText = "Desinstalando";
 
     /// <summary>Status strip text when signed in without a local lease and no sync has succeeded in this session.</summary>
     internal const string PendingSyncNoLeaseStatusText =
@@ -241,13 +244,14 @@ internal static class UiState
         PluginRow row,
         DateTimeOffset now,
         bool sessionExpired = false,
-        bool leaseSyncedInSession = true)
+        bool leaseSyncedInSession = true,
+        bool armedCleanupActive = false)
     {
         // A pending local removal is more actionable than any license label: the user must see
-        // it (and the administrator action) even when the catalog or the lease is unavailable.
+        // it (and the armed or recovery state) even when the catalog or the lease is unavailable.
         if (row.PendingUninstall != null)
         {
-            return (PendingUninstallRowText, PluginTone.PendingUninstall);
+            return (armedCleanupActive ? UninstallingRowText : PendingUninstallRowText, PluginTone.PendingUninstall);
         }
 
         if (row.Entitlement == null)

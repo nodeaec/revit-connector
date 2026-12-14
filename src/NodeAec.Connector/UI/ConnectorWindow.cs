@@ -852,11 +852,25 @@ public class ConnectorWindow : Window
 
     private FrameworkElement BuildPluginRow(PluginRow item, DateTimeOffset now, bool isLast)
     {
+        // A bundle already recorded for removal is not managed by "Desinstalar" anymore: the row
+        // shows either active resident cleanup ("Desinstalando — feche o Revit para concluir") or
+        // the single recovery action ("Concluir desinstalação") when recovery is needed.
+        bool isPendingUninstall = _pendingUninstalls.TryGetValue(item.Slug, out var pendingForSlug) &&
+                                  pendingForSlug != null &&
+                                  pendingForSlug.Count > 0;
+        IReadOnlyList<PendingCopyEvaluation> pendingEvaluations = isPendingUninstall
+            ? PendingElevationSelector.Evaluate(pendingForSlug, _machinePluginsRoot, _elevationHelperAvailable, now)
+            : Array.Empty<PendingCopyEvaluation>();
+        bool allArmed = isPendingUninstall &&
+                        pendingEvaluations.Count > 0 &&
+                        pendingEvaluations.All(e => e.IsArmed);
+
         var (statusText, tone) = UiState.RowStatus(
             item,
             now,
             sessionExpired: _sessionState == SessionState.Expired,
-            leaseSyncedInSession: !IsLoggedIn || SessionSyncState.HasSyncedInSession);
+            leaseSyncedInSession: !IsLoggedIn || SessionSyncState.HasSyncedInSession,
+            armedCleanupActive: allArmed);
         (Color fill, Color ink) = tone switch
         {
             PluginTone.Ok => (UiTheme.GoodSoft, UiTheme.Good),
@@ -874,11 +888,6 @@ public class ConnectorWindow : Window
             action = PluginAction.None;
         }
 
-        // A bundle already recorded for removal is not managed by "Desinstalar" anymore: the row
-        // explains why it remains and, when allowed, offers the explicit administrator action.
-        bool isPendingUninstall = _pendingUninstalls.TryGetValue(item.Slug, out var pendingForSlug) &&
-                                  pendingForSlug != null &&
-                                  pendingForSlug.Count > 0;
         if (isPendingUninstall)
         {
             action = PluginAction.None;
@@ -888,9 +897,6 @@ public class ConnectorWindow : Window
                             !_installsStarted.Contains(item.Slug) &&
                             !isPendingUninstall;
 
-        IReadOnlyList<PendingCopyEvaluation> pendingEvaluations = isPendingUninstall
-            ? PendingElevationSelector.Evaluate(pendingForSlug, _machinePluginsRoot, _elevationHelperAvailable)
-            : Array.Empty<PendingCopyEvaluation>();
         PendingCopyEvaluation? singleElevationCandidate = pendingEvaluations.Count == 1 && pendingEvaluations[0].CanElevate
             ? pendingEvaluations[0]
             : null;
@@ -1021,7 +1027,7 @@ public class ConnectorWindow : Window
             if (canElevateSingle)
             {
                 var targetEntry = singleElevationCandidate!.Entry;
-                var btnElevate = CreateSecondaryButton("Remover como administrador");
+                var btnElevate = CreateSecondaryButton(PendingUninstallMessages.CompleteUninstallButtonLabel);
                 btnElevate.Foreground = UiTheme.Brush(UiTheme.Danger);
                 btnElevate.FontSize = 11;
                 btnElevate.Padding = new Thickness(10, 3, 10, 3);
@@ -1061,7 +1067,7 @@ public class ConnectorWindow : Window
                 if (copy.CanElevate)
                 {
                     var targetEntry = copy.Entry;
-                    var btnCopyElevate = CreateSecondaryButton("Remover como administrador");
+                    var btnCopyElevate = CreateSecondaryButton(PendingUninstallMessages.CompleteUninstallButtonLabel);
                     btnCopyElevate.Foreground = UiTheme.Brush(UiTheme.Danger);
                     btnCopyElevate.FontSize = 11;
                     btnCopyElevate.Padding = new Thickness(8, 2, 8, 2);
@@ -1187,10 +1193,16 @@ public class ConnectorWindow : Window
     private async Task<bool> UpdatePendingEntryAsync(
         PendingUninstallEntry entry,
         string reason,
-        bool manifestRemoved)
+        bool manifestRemoved,
+        int? armedHelperPid = null,
+        DateTimeOffset? armedAtUtc = null,
+        DateTimeOffset? armedExpiresAtUtc = null)
     {
         entry.Reason = reason;
         entry.ManifestRemoved = entry.ManifestRemoved || manifestRemoved;
+        entry.ArmedHelperPid = armedHelperPid;
+        entry.ArmedAtUtc = armedAtUtc;
+        entry.ArmedExpiresAtUtc = armedExpiresAtUtc;
         entry.Attempts = entry.Attempts == int.MaxValue ? int.MaxValue : entry.Attempts + 1;
 
         string filePath = PendingUninstallStore.DefaultFilePath();
@@ -1319,9 +1331,10 @@ public class ConnectorWindow : Window
     }
 
     /// <summary>
-    /// Uninstalls one plugin from its row ("Desinstalar"): asks for confirmation, removes the
-    /// managed bundles off the UI thread and reports the outcome. A bundle locked by the running
-    /// Revit is recorded for removal on the next start and the row explains the remaining step.
+    /// Uninstalls one plugin from its row ("Desinstalar") in one click: shows one confirmation
+    /// dialog explaining administrator approval and automatic completion on Revit close, runs
+    /// local + elevated removal off the UI thread, and updates the row. A resident armed helper
+    /// detaches cleanly without keeping the UI busy. Cancelling UAC leaves nothing changed.
     /// Only the plugin folder is touched — the account's license and local storage stay intact.
     /// </summary>
     /// <param name="row">The row whose plugin is uninstalled.</param>
@@ -1357,6 +1370,8 @@ public class ConnectorWindow : Window
         var confirm = MessageBox.Show(
             this,
             $"Deseja desinstalar {row.Name} (versão {version}) deste computador?\n\n" +
+            "O Windows vai pedir permissão de administrador. O plugin deixará de ser carregado imediatamente; " +
+            "se o Revit estiver aberto, salve seu trabalho e feche o Revit para concluir a remoção automaticamente.\n\n" +
             "A licença da sua conta permanece intacta — você pode reinstalar quando quiser.",
             "Desinstalar plugin",
             MessageBoxButton.YesNo,
@@ -1371,14 +1386,16 @@ public class ConnectorWindow : Window
         {
             Report("Desinstalando...", false);
 
-            var result = await Task.Run(() => PluginUninstaller.Uninstall(
+            var result = await Task.Run(() => OneClickUninstallWorkflow.Execute(
                 row.Slug,
                 InstalledBundleScanner.DefaultRoots(),
-                PendingUninstallStore.DefaultFilePath())).ConfigureAwait(true);
+                _machinePluginsRoot,
+                PendingUninstallStore.DefaultFilePath(),
+                _elevationHelperAvailable)).ConfigureAwait(true);
 
             switch (result.Outcome)
             {
-                case UninstallOutcome.Removed:
+                case OneClickUninstallOutcome.Removed:
                     _installStatus.Remove(row.Slug);
                     await RefreshPluginInventoryAsync().ConfigureAwait(true);
                     if (HasRemainingCopy(row.Slug, row.Name))
@@ -1391,19 +1408,36 @@ public class ConnectorWindow : Window
                     }
                     else
                     {
-                        SetFeedback($"{row.Name} desinstalado deste computador.", UiTheme.Good);
+                        SetFeedback(
+                            result.PersistFailed
+                                ? $"{row.Name} desinstalado deste computador. {PendingUninstallMessages.PersistFailed}"
+                                : $"{row.Name} desinstalado deste computador.",
+                            result.PersistFailed ? UiTheme.Warning : UiTheme.Good);
                     }
 
                     break;
 
-                case UninstallOutcome.PermissionDenied:
-                case UninstallOutcome.PendingRestart:
+                case OneClickUninstallOutcome.Armed:
+                    // Resident helper is waiting for Revit to close: keep the UI free and show the honest status.
+                    _installStatus.Remove(row.Slug);
                     await RefreshPendingStateAsync(result.PendingEntries).ConfigureAwait(true);
                     SetFeedback(result.Message, UiTheme.Warning);
                     RenderPluginRows();
                     break;
 
-                case UninstallOutcome.NotFound:
+                case OneClickUninstallOutcome.Cancelled:
+                    _installStatus.Remove(row.Slug);
+                    await RefreshPendingStateAsync().ConfigureAwait(true);
+                    SetFeedback(result.Message, UiTheme.Warning);
+                    RenderPluginRows();
+                    break;
+
+                case OneClickUninstallOutcome.InProgress:
+                    await RefreshPendingStateAsync(result.PendingEntries).ConfigureAwait(true);
+                    TrackHungHelperCompletion(result.CompletionTask);
+                    break;
+
+                case OneClickUninstallOutcome.NotFound:
                     _installStatus.Remove(row.Slug);
                     await RefreshPluginInventoryAsync().ConfigureAwait(true);
                     break;
@@ -1463,11 +1497,10 @@ public class ConnectorWindow : Window
     }
 
     /// <summary>
-    /// Handles the explicit "Remover como administrador" action for one specific pending copy:
-    /// confirms what Windows will ask, starts the elevated helper for that validated machine
-    /// bundle, and persists the observed outcome. A UAC cancellation changes nothing. If the
-    /// helper times out without confirmed exit, keeps the panel in the "in progress" state until
-    /// exit is observed.
+    /// Handles the single recovery action ("Concluir desinstalação") for a pending copy whose
+    /// armed cleanup did not survive (reboot/logoff/timeout) or came from an earlier version:
+    /// confirms admin permission, runs the elevated helper (which finishes immediately or arms
+    /// resident cleanup), and persists the observed outcome. A UAC cancellation changes nothing.
     /// </summary>
     /// <param name="row">Row whose pending bundle is retried.</param>
     /// <param name="entry">Specific pending bundle copy chosen by the user.</param>
@@ -1497,9 +1530,10 @@ public class ConnectorWindow : Window
 
         var confirm = MessageBox.Show(
             this,
-            $"O Windows vai pedir permissão de administrador para remover a pasta de {row.Name}.\n\n" +
-            "O Revit continuará aberto. Nenhuma outra pasta será alterada. Continuar?",
-            "Remover como administrador",
+            $"O Windows vai pedir permissão de administrador para concluir a desinstalação de {row.Name}.\n\n" +
+            "Se o Revit estiver aberto, salve seu trabalho e feche o Revit para concluir a remoção automaticamente. " +
+            "Nenhuma outra pasta será alterada. Continuar?",
+            PendingUninstallMessages.CompleteUninstallButtonLabel,
             MessageBoxButton.YesNo,
             MessageBoxImage.Warning);
         if (confirm != MessageBoxResult.Yes)
@@ -1511,10 +1545,10 @@ public class ConnectorWindow : Window
         try
         {
             SetFeedback("Solicitando permissão de administrador...", UiTheme.Primary);
-            var result = await Task.Run(() =>
-                ElevatedBundleRemover.Remove(entry.BundlePath, entry.Slug, _machinePluginsRoot)).ConfigureAwait(true);
-
             string filePath = PendingUninstallStore.DefaultFilePath();
+            var result = await Task.Run(() =>
+                ElevatedBundleRemover.Remove(entry.BundlePath, entry.Slug, _machinePluginsRoot, filePath)).ConfigureAwait(true);
+
             switch (result.Outcome)
             {
                 case ElevatedRemovalOutcome.Removed:
@@ -1553,9 +1587,29 @@ public class ConnectorWindow : Window
 
                     break;
 
+                case ElevatedRemovalOutcome.Armed:
+                {
+                    bool saved = await UpdatePendingEntryAsync(
+                        entry,
+                        PendingUninstallReasons.Locked,
+                        manifestRemoved: true,
+                        armedHelperPid: result.ArmedHelperPid,
+                        armedAtUtc: result.ArmedAtUtc,
+                        armedExpiresAtUtc: result.ArmedExpiresAtUtc).ConfigureAwait(true);
+                    string msg = saved
+                        ? PendingUninstallMessages.ArmedCleanup
+                        : PendingUninstallMessages.ArmedCleanup + " " + PendingUninstallMessages.PersistFailed;
+                    SetFeedback(msg, UiTheme.Warning);
+                    RenderPluginList();
+                    break;
+                }
+
                 case ElevatedRemovalOutcome.Disabled:
                 {
-                    bool saved = await UpdatePendingEntryAsync(entry, ReasonForBlock(result.BlockReason), manifestRemoved: true).ConfigureAwait(true);
+                    bool saved = await UpdatePendingEntryAsync(
+                        entry,
+                        OneClickUninstallWorkflow.ReasonForBlock(result.BlockReason),
+                        manifestRemoved: true).ConfigureAwait(true);
                     string msg = saved
                         ? PendingUninstallMessages.MachineResidual
                         : PendingUninstallMessages.MachineResidual + " " + PendingUninstallMessages.PersistFailed;
@@ -1568,7 +1622,10 @@ public class ConnectorWindow : Window
                 {
                     bool manifestRemoved =
                         PathProbe.ObserveFile(Path.Combine(entry.BundlePath, "PackageContents.xml")) == PathState.Missing;
-                    bool saved = await UpdatePendingEntryAsync(entry, ReasonForBlock(result.BlockReason), manifestRemoved).ConfigureAwait(true);
+                    bool saved = await UpdatePendingEntryAsync(
+                        entry,
+                        OneClickUninstallWorkflow.ReasonForBlock(result.BlockReason),
+                        manifestRemoved).ConfigureAwait(true);
                     string msg = PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, elevationAvailable: _elevationHelperAvailable);
                     if (!saved)
                     {
@@ -1603,36 +1660,15 @@ public class ConnectorWindow : Window
                 }
 
                 case ElevatedRemovalOutcome.InProgress:
-                    _elevatedRemovalInProgress = true;
-                    SetFeedback(PendingUninstallMessages.InProgress, UiTheme.Warning);
-                    if (result.CompletionTask != null)
-                    {
-                        _ = result.CompletionTask.ContinueWith(_ =>
-                        {
-                            try
-                            {
-                                Dispatcher.InvokeAsync(async () =>
-                                {
-                                    _elevatedRemovalInProgress = false;
-                                    SetInstallBusy(_installBusy);
-                                    await RefreshPluginInventoryAsync().ConfigureAwait(true);
-                                });
-                            }
-                            catch
-                            {
-                                // Window may already be closed.
-                            }
-                        }, TaskScheduler.Default);
-                    }
-
+                    TrackHungHelperCompletion(result.CompletionTask);
                     break;
 
                 case ElevatedRemovalOutcome.Cancelled:
-                    SetFeedback("A remoção como administrador foi cancelada. Nenhuma alteração foi feita.", UiTheme.Warning);
+                    SetFeedback("A desinstalação foi cancelada. Nenhuma alteração foi feita.", UiTheme.Warning);
                     break;
 
                 default:
-                    SetFeedback("Não foi possível confirmar o resultado da remoção como administrador. Verifique o painel e tente novamente.", UiTheme.Warning);
+                    SetFeedback("Não foi possível confirmar o resultado da desinstalação. Verifique o painel e tente novamente.", UiTheme.Warning);
                     break;
             }
         }
@@ -1642,19 +1678,32 @@ public class ConnectorWindow : Window
         }
     }
 
-    /// <summary>Maps the helper's blocker to the persisted pending reason.</summary>
-    private static string ReasonForBlock(ElevatedRemovalBlockReason reason)
+    /// <summary>
+    /// Tracks a genuinely hung elevated helper (initial phase timed out without exiting or
+    /// signalling armed) and re-enables actions once the OS process exits.
+    /// </summary>
+    private void TrackHungHelperCompletion(Task? completionTask)
     {
-        switch (reason)
+        _elevatedRemovalInProgress = true;
+        SetFeedback(PendingUninstallMessages.InProgress, UiTheme.Warning);
+        if (completionTask != null)
         {
-            case ElevatedRemovalBlockReason.PermissionDenied:
-                return PendingUninstallReasons.Permission;
-            case ElevatedRemovalBlockReason.Locked:
-                return PendingUninstallReasons.Locked;
-            case ElevatedRemovalBlockReason.Rejected:
-                return PendingUninstallReasons.Rejected;
-            default:
-                return PendingUninstallReasons.Unknown;
+            _ = completionTask.ContinueWith(_ =>
+            {
+                try
+                {
+                    Dispatcher.InvokeAsync(async () =>
+                    {
+                        _elevatedRemovalInProgress = false;
+                        SetInstallBusy(_installBusy);
+                        await RefreshPluginInventoryAsync().ConfigureAwait(true);
+                    });
+                }
+                catch
+                {
+                    // Window may already be closed.
+                }
+            }, TaskScheduler.Default);
         }
     }
 
