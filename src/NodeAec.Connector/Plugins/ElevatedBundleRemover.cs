@@ -130,12 +130,16 @@ internal sealed class ElevatedRemovalResult
 /// reparse point through its open handle via <c>SetFileInformationByHandle(FileDispositionInfo)</c>.
 /// </para>
 /// <para>
-/// When payload deletion fails solely because a <c>Revit</c> process holds a file lock (Win32
-/// 32/33/145, never ACL denial 5/1314), the same elevated helper signals <c>ARMED:&lt;pid&gt;</c>
-/// through the pre-created handshake file and stays resident (hidden, no window) until all
+/// When payload deletion fails while a <c>Revit</c> process is running (including Win32 5
+/// <c>ERROR_ACCESS_DENIED</c> / <c>STATUS_CANNOT_DELETE</c> for mapped DLLs, as well as 32/33/145
+/// and 1314, after <c>PackageContents.xml</c> was already removed under the elevated token), the
+/// same elevated helper signals <c>ARMED:&lt;pid&gt;</c> into a handle-verified, <c>CREATE_NEW</c>
+/// file under <c>%ProgramData%\NodeAec\uninstall-signals</c> (keyed only by a validated 32-hex
+/// GUID, never an arbitrary caller path) and stays resident (hidden, no window) until all
 /// <c>Revit</c> processes exit or <see cref="ResidentTimeoutSeconds"/> elapses. Once Revit exits,
-/// the helper deletes the remaining payload and bundle directory by handle, clears the matching
-/// entry from <c>pending-uninstalls.json</c>, and exits — with no second UAC prompt. If the
+/// the helper deletes the remaining payload and bundle directory by handle and exits — with no
+/// second UAC prompt. The helper never touches <c>%APPDATA%</c> or <c>pending-uninstalls.json</c>;
+/// the Connector reconciles the queue automatically when the folder is observed missing. If the
 /// lifetime expires or the session logs off, <c>pending-uninstalls.json</c> remains intact so the
 /// user can recover with one click.
 /// </para>
@@ -143,9 +147,10 @@ internal sealed class ElevatedRemovalResult
 internal static class ElevatedBundleRemover
 {
     /// <summary>
-    /// Fixed helper script; <c>@@DATA@@</c>, <c>@@SLUG@@</c>, <c>@@PENDING@@</c>, and
-    /// <c>@@SIGNAL@@</c> are replaced by base64-encoded UTF-8 payloads, and
-    /// <c>@@RESIDENT_TIMEOUT@@</c> by the integer resident lifetime in seconds.
+    /// Fixed helper script; <c>@@DATA@@</c> and <c>@@SLUG@@</c> are replaced by base64-encoded
+    /// UTF-8 payloads, <c>@@SIGNAL_ID@@</c> by a validated 32-character lowercase hex GUID (or
+    /// empty string), and <c>@@RESIDENT_TIMEOUT@@</c> by the integer resident lifetime in seconds.
+    /// No arbitrary user-supplied path is ever written or deleted by the elevated script.
     /// </summary>
     private const string ScriptTemplate = @"$ErrorActionPreference = 'Stop'
 $PSModuleAutoLoadingPreference = 'None'
@@ -163,12 +168,16 @@ function Open-Guard([string]$path, [bool]$directory, [uint32]$access) {
     }
     $handle
 }
-function Get-HandleAttributes([Microsoft.Win32.SafeHandles.SafeFileHandle]$handle) {
+function Get-HandleFileInfo([Microsoft.Win32.SafeHandles.SafeFileHandle]$handle) {
     $info = [byte[]]::new(52)
     if (-not $native::GetFileInformationByHandle($handle, $info)) {
         $code = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
         throw [ComponentModel.Win32Exception]::new($code)
     }
+    $info
+}
+function Get-HandleAttributes([Microsoft.Win32.SafeHandles.SafeFileHandle]$handle) {
+    $info = Get-HandleFileInfo $handle
     [BitConverter]::ToUInt32($info, 0)
 }
 function Delete-ByHandle([Microsoft.Win32.SafeHandles.SafeFileHandle]$handle) {
@@ -181,77 +190,71 @@ function Delete-ByHandle([Microsoft.Win32.SafeHandles.SafeFileHandle]$handle) {
 function Get-Win32Code($exception) {
     if ($null -eq $exception) { return 0 }
     if ($exception -is [ComponentModel.Win32Exception]) { return [int]$exception.NativeErrorCode }
+    if ($exception -is [UnauthorizedAccessException]) { return 5 }
     if ($exception -is [IO.IOException]) { return [int]($exception.HResult -band 0xFFFF) }
     if ($null -ne $exception.InnerException) { return (Get-Win32Code $exception.InnerException) }
     return 0
 }
-function Test-LockWin32([int]$code) {
-    return ($code -eq 32 -or $code -eq 33 -or $code -eq 145)
+function Test-PostManifestLockWin32([int]$code, [bool]$revitRunning) {
+    if ($code -eq 32 -or $code -eq 33 -or $code -eq 145) { return $true }
+    if ($revitRunning -and ($code -eq 5 -or $code -eq 1314)) { return $true }
+    return $false
 }
 function Test-RevitRunning {
     $procs = [Diagnostics.Process]::GetProcessesByName('Revit')
     try { return ($procs.Length -gt 0) }
     finally { foreach ($p in $procs) { $p.Dispose() } }
 }
-function Write-ArmedSignal([string]$signalPath) {
-    if ([string]::IsNullOrWhiteSpace($signalPath)) { return }
+function Write-ArmedSignal([string]$signalId, [string]$programData) {
+    if ([string]::IsNullOrWhiteSpace($signalId) -or $signalId -cnotmatch '^[0-9a-f]{32}$') { return $null }
+    if ([string]::IsNullOrWhiteSpace($programData)) { return $null }
+    $dirGuards = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
+    $sigHandle = $null
     try {
-        if (-not [IO.File]::Exists($signalPath)) { return }
-        if (([IO.File]::GetAttributes($signalPath) -band 0x400) -ne 0) { return }
+        $nodeAecDir = [IO.Path]::Combine($programData, 'NodeAec')
+        $signalDir = [IO.Path]::Combine($nodeAecDir, 'uninstall-signals')
+        [void][IO.Directory]::CreateDirectory($signalDir)
+        foreach ($ancestor in @($programData, $nodeAecDir, $signalDir)) {
+            $g = Open-Guard $ancestor $true 0x80000000
+            $dirGuards.Add($g)
+            $a = Get-HandleAttributes $g
+            if (($a -band 0x400) -ne 0 -or ($a -band 0x10) -eq 0) { return $null }
+        }
+        $sigFile = [IO.Path]::Combine($signalDir, $signalId + '.armed')
+        # CREATE_NEW (1) + FILE_FLAG_OPEN_REPARSE_POINT (0x00200000) + GENERIC_WRITE | DELETE (0x40010000), share Read|Delete (5)
+        $sigHandle = $native::CreateFileW($sigFile, [uint32]0x40010000, [uint32]5, [IntPtr]::Zero, [uint32]1, [uint32]0x00200000, [IntPtr]::Zero)
+        if ($sigHandle.IsInvalid) {
+            $sigHandle.Dispose()
+            $sigHandle = $null
+            return $null
+        }
+        $info = Get-HandleFileInfo $sigHandle
+        $attrs = [BitConverter]::ToUInt32($info, 0)
+        $nLinks = [BitConverter]::ToUInt32($info, 40)
+        if (($attrs -band (0x400 -bor 0x10)) -ne 0 -or $nLinks -ne 1) {
+            $sigHandle.Dispose()
+            $sigHandle = $null
+            return $null
+        }
         $bytes = [Text.Encoding]::UTF8.GetBytes(""ARMED:$PID"")
-        [IO.File]::WriteAllBytes($signalPath, $bytes)
-    }
-    catch { }
-}
-function Clear-PendingEntry([string]$pendingPath, [string]$expectedSlug, [string]$expectedBundle) {
-    if ([string]::IsNullOrWhiteSpace($pendingPath)) { return }
-    $lockStream = $null
-    try {
-        $fullPending = [IO.Path]::GetFullPath($pendingPath)
-        if (-not [string]::Equals([IO.Path]::GetFileName($fullPending), 'pending-uninstalls.json', [StringComparison]::OrdinalIgnoreCase)) { return }
-        if (-not [IO.File]::Exists($fullPending)) { return }
-        if (([IO.File]::GetAttributes($fullPending) -band 0x400) -ne 0) { return }
-        $lockPath = $fullPending + '.lock'
-        $lockDeadline = [DateTime]::UtcNow.AddSeconds(5)
-        while ($null -eq $lockStream) {
-            try {
-                $lockStream = [IO.FileStream]::new($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-            }
-            catch [IO.IOException] {
-                if ([DateTime]::UtcNow -ge $lockDeadline) { return }
-                [Threading.Thread]::Sleep(50)
-            }
-        }
-        if (-not [IO.File]::Exists($fullPending)) { return }
-        $raw = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($fullPending))
-        $parsed = @(Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $raw)
-        $kept = [Collections.Generic.List[object]]::new()
-        foreach ($entry in $parsed) {
-            if ($null -eq $entry) { continue }
-            $sameSlug = [string]::Equals([string]$entry.slug, $expectedSlug, [StringComparison]::OrdinalIgnoreCase)
-            $entryBundle = ([string]$entry.bundlePath).TrimEnd([char[]]@('\', '/'))
-            $sameBundle = [string]::Equals($entryBundle, $expectedBundle, [StringComparison]::OrdinalIgnoreCase)
-            if (-not ($sameSlug -and $sameBundle)) {
-                $kept.Add($entry)
-            }
-        }
-        if ($kept.Count -eq 0) {
-            [IO.File]::Delete($fullPending)
-            return
-        }
-        $updatedJson = Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject @($kept) -Depth 5
-        $tmpPath = $fullPending + '.tmp.' + [Guid]::NewGuid().ToString('N')
-        [IO.File]::WriteAllBytes($tmpPath, [Text.Encoding]::UTF8.GetBytes($updatedJson))
+        $fs = [IO.FileStream]::new($sigHandle, [IO.FileAccess]::Write, 128, $false)
         try {
-            [IO.File]::Copy($tmpPath, $fullPending, $true)
+            $fs.Write($bytes, 0, $bytes.Length)
+            $fs.Flush()
         }
         finally {
-            if ([IO.File]::Exists($tmpPath)) { [IO.File]::Delete($tmpPath) }
+            # Dispose FileStream only if we are not returning the handle; keep handle alive for Delete-ByHandle in finally.
         }
+        $ret = $sigHandle
+        $sigHandle = $null
+        return $ret
     }
-    catch { }
+    catch {
+        if ($null -ne $sigHandle) { $sigHandle.Dispose() }
+        return $null
+    }
     finally {
-        if ($null -ne $lockStream) { $lockStream.Dispose() }
+        for ($idx = $dirGuards.Count - 1; $idx -ge 0; $idx--) { $dirGuards[$idx].Dispose() }
     }
 }
 function Exit-ForWin32([int]$code, [bool]$isManifest) {
@@ -278,11 +281,11 @@ function Remove-Entry([string]$entry) {
 }
 $guards = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
 $metadataStream = $null
+$signalHandle = $null
 try {
     $target = Decode '@@DATA@@'
     $slug = Decode '@@SLUG@@'
-    $pendingPath = Decode '@@PENDING@@'
-    $signalPath = Decode '@@SIGNAL@@'
+    $signalId = '@@SIGNAL_ID@@'
     $residentTimeoutSeconds = [int]@@RESIDENT_TIMEOUT@@
     if ($slug -cnotmatch '^[a-z0-9]+(?:-[a-z0-9]+)*$' -or $slug.Length -gt 100 -or $slug -eq 'nodeaec-connector') { exit 20 }
     $programData = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
@@ -416,7 +419,8 @@ try {
     }
     catch {
         $code = Get-Win32Code $_.Exception
-        if ((Test-LockWin32 $code) -and (Test-RevitRunning)) {
+        $revitActive = Test-RevitRunning
+        if ($revitActive -and (Test-PostManifestLockWin32 $code $true)) {
             $lockedByRevit = $true
         }
         else {
@@ -425,11 +429,10 @@ try {
     }
 
     if (-not $lockedByRevit) {
-        Clear-PendingEntry $pendingPath $slug $full
         exit 0
     }
 
-    Write-ArmedSignal $signalPath
+    $signalHandle = Write-ArmedSignal $signalId $programData
     $deadline = [DateTime]::UtcNow.AddSeconds($residentTimeoutSeconds)
     while (Test-RevitRunning) {
         if ([DateTime]::UtcNow -ge $deadline) {
@@ -447,7 +450,7 @@ try {
         }
         catch {
             $code = Get-Win32Code $_.Exception
-            if (-not (Test-LockWin32 $code) -or $retry -eq 4) {
+            if (-not ($code -eq 5 -or $code -eq 32 -or $code -eq 33 -or $code -eq 145) -or $retry -eq 4) {
                 throw
             }
             [Threading.Thread]::Sleep(1000)
@@ -455,7 +458,6 @@ try {
     }
 
     if ($finalDeleted) {
-        Clear-PendingEntry $pendingPath $slug $full
         exit 0
     }
     exit 14
@@ -466,6 +468,10 @@ catch [System.Security.SecurityException] { exit 13 }
 catch [IO.IOException] { Exit-ForWin32 ($_.Exception.HResult -band 0xFFFF) $false }
 catch { exit 30 }
 finally {
+    if ($null -ne $signalHandle) {
+        try { Delete-ByHandle $signalHandle } catch { }
+        $signalHandle.Dispose()
+    }
     if ($null -ne $metadataStream) { $metadataStream.Dispose() }
     for ($index = $guards.Count - 1; $index -ge 0; $index--) { $guards[$index].Dispose() }
 }
@@ -693,6 +699,160 @@ finally {
     }
 
     /// <summary>
+    /// Validates that <paramref name="signalId"/> is a 32-character lowercase hexadecimal token
+    /// (GUID in <c>"N"</c> format). Never accepts paths, separators, or arbitrary strings.
+    /// </summary>
+    /// <param name="signalId">Candidate signal token.</param>
+    /// <returns><c>true</c> only for a strict 32-char lowercase hex token.</returns>
+    internal static bool IsValidSignalId(string? signalId)
+    {
+        if (string.IsNullOrEmpty(signalId) || signalId!.Length != 32)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < signalId.Length; i++)
+        {
+            char c = signalId[i];
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+            if (!hex)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Trusted machine-scoped signal directory (<c>%ProgramData%\NodeAec\uninstall-signals</c>).
+    /// The elevated helper derives this path itself from <see cref="Environment.SpecialFolder.CommonApplicationData"/>
+    /// and never accepts an arbitrary path from the non-elevated caller.
+    /// </summary>
+    /// <returns>Absolute signal directory path.</returns>
+    internal static string SignalDirectory() =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "NodeAec",
+            "uninstall-signals");
+
+    /// <summary>
+    /// Resolves and validates the signal file path under <paramref name="programDataRoot"/> for
+    /// <paramref name="signalId"/>. Rejects invalid tokens, path traversal, reparse points in
+    /// any expected ancestor (<c>programDataRoot</c>, <c>NodeAec</c>, <c>uninstall-signals</c>),
+    /// pre-existing files (mirroring <c>CREATE_NEW</c>), and hardlinks (<paramref name="observedLinkCount"/> &gt; 1).
+    /// </summary>
+    /// <param name="programDataRoot">Trusted OS <c>CommonApplicationData</c> root.</param>
+    /// <param name="signalId">32-char lowercase hex signal token.</param>
+    /// <param name="fullPath">Resolved signal file path when valid; <c>null</c> otherwise.</param>
+    /// <param name="rejectExisting">When <c>true</c> (helper write guard), rejects any pre-existing file/link.</param>
+    /// <param name="observedLinkCount">Observed NTFS/POSIX hardlink count (1 for a normal file; &gt; 1 rejects hardlink).</param>
+    /// <returns><c>true</c> only when the signal target is strictly inside the trusted tree and passes all guards.</returns>
+    internal static bool TryValidateSignalTarget(
+        string programDataRoot,
+        string? signalId,
+        out string? fullPath,
+        bool rejectExisting = true,
+        int observedLinkCount = 1)
+    {
+        fullPath = null;
+        try
+        {
+            if (string.IsNullOrWhiteSpace(programDataRoot) || !IsValidSignalId(signalId) || observedLinkCount != 1)
+            {
+                return false;
+            }
+
+            string root = PathProbe.NormalizeDirectory(programDataRoot);
+            if (!Path.IsPathRooted(root))
+            {
+                return false;
+            }
+
+            string nodeAecDir = Path.Combine(root, "NodeAec");
+            string signalDir = Path.Combine(nodeAecDir, "uninstall-signals");
+            string candidate = Path.GetFullPath(Path.Combine(signalDir, signalId! + ".armed"));
+
+            string? candidateParent = Path.GetDirectoryName(candidate);
+            if (candidateParent == null ||
+                !string.Equals(PathProbe.NormalizeDirectory(candidateParent), PathProbe.NormalizeDirectory(signalDir), StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // Reject reparse points on any existing ancestor in the trusted signal chain.
+            foreach (string ancestor in new[] { root, nodeAecDir, signalDir })
+            {
+                if (Directory.Exists(ancestor) && PathProbe.IsReparsePoint(ancestor))
+                {
+                    return false;
+                }
+
+                if (File.Exists(ancestor))
+                {
+                    return false;
+                }
+            }
+
+            if (File.Exists(candidate) || Directory.Exists(candidate))
+            {
+                if (rejectExisting || PathProbe.IsReparsePoint(candidate))
+                {
+                    return false;
+                }
+            }
+
+            fullPath = candidate;
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Classifies whether a Win32 error encountered after <c>PackageContents.xml</c> was already
+    /// removed by the elevated helper should arm the resident waiter. Under Windows, calling
+    /// <c>SetFileInformationByHandle(FileDispositionInfo)</c> on a DLL mapped into <c>Revit.exe</c>
+    /// returns <c>STATUS_CANNOT_DELETE</c> -&gt; Win32 <c>5</c> (<c>ERROR_ACCESS_DENIED</c>), in
+    /// addition to sharing/lock codes <c>32</c>/<c>33</c>/<c>145</c>. Because the helper is already
+    /// elevated and successfully deleted the manifest in the same folder, those codes while Revit
+    /// is running indicate a loaded-module lock rather than an ACL refusal.
+    /// </summary>
+    /// <param name="win32ErrorCode">Observed Win32 native error code.</param>
+    /// <param name="manifestRemoved">Whether <c>PackageContents.xml</c> was already removed.</param>
+    /// <param name="revitRunning">Whether any <c>Revit</c> process is currently running.</param>
+    /// <returns><c>true</c> when the helper should enter resident wait mode.</returns>
+    internal static bool ShouldArmResidentForError(int win32ErrorCode, bool manifestRemoved, bool revitRunning)
+    {
+        if (!manifestRemoved || !revitRunning)
+        {
+            return false;
+        }
+
+        return win32ErrorCode == 5 ||
+               win32ErrorCode == 32 ||
+               win32ErrorCode == 33 ||
+               win32ErrorCode == 145 ||
+               win32ErrorCode == 1314;
+    }
+
+    /// <summary>
+    /// Whether a Win32 error during the short post-Revit-exit retry loop should be retried
+    /// (covering transient DLL unmapping delays that return 5, 32, 33, or 145).
+    /// </summary>
+    /// <param name="win32ErrorCode">Observed Win32 native error code.</param>
+    /// <returns><c>true</c> when a short retry is appropriate.</returns>
+    internal static bool ShouldRetryAfterRevitExit(int win32ErrorCode)
+    {
+        return win32ErrorCode == 5 ||
+               win32ErrorCode == 32 ||
+               win32ErrorCode == 33 ||
+               win32ErrorCode == 145;
+    }
+
+    /// <summary>
     /// Builds the start info for the elevated helper: fixed process, fixed script, no command
     /// line quoting of user data. The UAC prompt is requested with <c>runas</c>. The inline
     /// <c>-EncodedCommand</c> has no script file, so no execution-policy switch is needed.
@@ -700,23 +860,21 @@ finally {
     /// <param name="powerShellPath">OS-protected PowerShell executable.</param>
     /// <param name="bundleDir">Validated bundle folder encoded into the script payload.</param>
     /// <param name="slug">Expected product slug encoded separately from the path.</param>
-    /// <param name="pendingFilePath">Optional pending-queue path encoded separately.</param>
-    /// <param name="armedSignalPath">Optional pre-created handshake file path encoded separately.</param>
+    /// <param name="armedSignalId">Optional 32-char lowercase hex token for the ProgramData armed signal.</param>
     /// <param name="residentTimeoutSeconds">Maximum resident wait duration in seconds.</param>
     /// <returns>Start info ready for <see cref="Process.Start(ProcessStartInfo)"/>.</returns>
     internal static ProcessStartInfo BuildStartInfo(
         string powerShellPath,
         string bundleDir,
         string slug,
-        string? pendingFilePath = null,
-        string? armedSignalPath = null,
+        string? armedSignalId = null,
         int residentTimeoutSeconds = ResidentTimeoutSeconds)
     {
         var startInfo = new ProcessStartInfo
         {
             FileName = powerShellPath,
             Arguments = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " +
-                        EncodeCommand(BuildScript(bundleDir, slug, pendingFilePath, armedSignalPath, residentTimeoutSeconds)),
+                        EncodeCommand(BuildScript(bundleDir, slug, armedSignalId, residentTimeoutSeconds)),
             UseShellExecute = true,
             Verb = "runas",
             WindowStyle = ProcessWindowStyle.Hidden,
@@ -734,30 +892,30 @@ finally {
         return startInfo;
     }
 
-    /// <summary>Generates the fixed helper script with the base64 bundle path, slug, and optional resident parameters inserted.</summary>
+    /// <summary>
+    /// Generates the fixed helper script with the base64 bundle path, slug, and optional
+    /// validated 32-hex signal token inserted. Arbitrary paths passed as <paramref name="armedSignalId"/>
+    /// are rejected and replaced with an empty string.
+    /// </summary>
     /// <param name="bundleDir">Validated bundle folder.</param>
     /// <param name="slug">Expected product slug.</param>
-    /// <param name="pendingFilePath">Optional <c>pending-uninstalls.json</c> path for post-deletion cleanup.</param>
-    /// <param name="armedSignalPath">Optional handshake file path written when entering resident wait mode.</param>
+    /// <param name="armedSignalId">Optional 32-char lowercase hex token (non-hex values are dropped).</param>
     /// <param name="residentTimeoutSeconds">Maximum resident lifetime in seconds.</param>
     /// <returns>Full PowerShell script text.</returns>
     internal static string BuildScript(
         string bundleDir,
         string slug,
-        string? pendingFilePath = null,
-        string? armedSignalPath = null,
+        string? armedSignalId = null,
         int residentTimeoutSeconds = ResidentTimeoutSeconds)
     {
         string payload = Convert.ToBase64String(Encoding.UTF8.GetBytes(bundleDir ?? string.Empty));
         string slugPayload = Convert.ToBase64String(Encoding.UTF8.GetBytes(slug ?? string.Empty));
-        string pendingPayload = Convert.ToBase64String(Encoding.UTF8.GetBytes(pendingFilePath ?? string.Empty));
-        string signalPayload = Convert.ToBase64String(Encoding.UTF8.GetBytes(armedSignalPath ?? string.Empty));
+        string safeSignalId = IsValidSignalId(armedSignalId) ? armedSignalId! : string.Empty;
         int safeTimeout = Math.Max(1, residentTimeoutSeconds);
         return ScriptTemplate
             .Replace("@@DATA@@", payload)
             .Replace("@@SLUG@@", slugPayload)
-            .Replace("@@PENDING@@", pendingPayload)
-            .Replace("@@SIGNAL@@", signalPayload)
+            .Replace("@@SIGNAL_ID@@", safeSignalId)
             .Replace("@@RESIDENT_TIMEOUT@@", safeTimeout.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
 
@@ -834,84 +992,129 @@ finally {
         }
 
         bool useProductionSignal = startProcess == StartElevated;
-        string? armedSignalPath = useProductionSignal ? TryCreateArmedSignalFile(pendingFilePath) : null;
+        string? armedSignalId = useProductionSignal ? Guid.NewGuid().ToString("N") : null;
+        string? armedSignalPath = null;
+        if (useProductionSignal && armedSignalId != null)
+        {
+            string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            if (TryValidateSignalTarget(programData, armedSignalId, out string? resolvedPath, rejectExisting: false))
+            {
+                armedSignalPath = resolvedPath;
+            }
+        }
+
+        string manifestPath = Path.Combine(bundleDir, "PackageContents.xml");
+        ProcessStartInfo startInfo = BuildStartInfo(
+            powerShellPath,
+            bundleDir,
+            slug,
+            armedSignalId,
+            ResidentTimeoutSeconds);
+        int exitCode;
         try
         {
-            ProcessStartInfo startInfo = BuildStartInfo(
-                powerShellPath,
-                bundleDir,
-                slug,
-                pendingFilePath,
-                armedSignalPath,
-                ResidentTimeoutSeconds);
-            int exitCode;
-            try
+            exitCode = useProductionSignal
+                ? StartElevatedWithSignal(
+                    startInfo,
+                    armedSignalPath,
+                    () => observeFile(manifestPath) == PathState.Missing,
+                    ResidentTimeoutSeconds)
+                : startProcess(startInfo);
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorCancelled)
+        {
+            ConnectorLog.Write("INFO", $"Remoção elevada cancelada pelo usuário: {SafeName(bundleDir)}.");
+            return new ElevatedRemovalResult(ElevatedRemovalOutcome.Cancelled, ElevatedRemovalBlockReason.None);
+        }
+        catch (HelperArmedException ex)
+        {
+            return VerifyArmedOutcome(bundleDir, observeDirectory, observeFile, ex);
+        }
+        catch (HelperStillRunningException ex)
+        {
+            return HandleTimedOutHelper(bundleDir, observeDirectory, observeFile, ex);
+        }
+        catch (Exception ex)
+        {
+            ConnectorLog.Write("WARN", $"Remoção elevada não pôde ser iniciada para {SafeName(bundleDir)}: {ex.GetType().Name}.");
+            return new ElevatedRemovalResult(ElevatedRemovalOutcome.Failed, ElevatedRemovalBlockReason.Unknown);
+        }
+
+        // The helper's exit code is never trusted as proof: success exists only when BOTH the
+        // folder and the fixed manifest name are observed missing. Inconsistent or inconclusive
+        // probes stay failures.
+        PathState folder = observeDirectory(bundleDir);
+        PathState manifest = observeFile(manifestPath);
+        if (folder == PathState.Missing)
+        {
+            if (manifest != PathState.Missing)
             {
-                exitCode = useProductionSignal
-                    ? StartElevatedWithSignal(startInfo, armedSignalPath, ResidentTimeoutSeconds)
-                    : startProcess(startInfo);
-            }
-            catch (Win32Exception ex) when (ex.NativeErrorCode == ErrorCancelled)
-            {
-                ConnectorLog.Write("INFO", $"Remoção elevada cancelada pelo usuário: {SafeName(bundleDir)}.");
-                return new ElevatedRemovalResult(ElevatedRemovalOutcome.Cancelled, ElevatedRemovalBlockReason.None);
-            }
-            catch (HelperArmedException ex)
-            {
-                return VerifyArmedOutcome(bundleDir, observeDirectory, observeFile, ex);
-            }
-            catch (HelperStillRunningException ex)
-            {
-                ConnectorLog.Write("WARN", $"Auxiliar elevado continua em execução para {SafeName(bundleDir)}; aguardando término.");
-                return new ElevatedRemovalResult(ElevatedRemovalOutcome.InProgress, ElevatedRemovalBlockReason.InProgress, ex.CompletionTask);
-            }
-            catch (Exception ex)
-            {
-                ConnectorLog.Write("WARN", $"Remoção elevada não pôde ser iniciada para {SafeName(bundleDir)}: {ex.GetType().Name}.");
+                ConnectorLog.Write("WARN", $"Verificação da remoção elevada inconsistente para {SafeName(bundleDir)}.");
                 return new ElevatedRemovalResult(ElevatedRemovalOutcome.Failed, ElevatedRemovalBlockReason.Unknown);
             }
 
-            // The helper's exit code is never trusted as proof: success exists only when BOTH the
-            // folder and the fixed manifest name are observed missing. Inconsistent or inconclusive
-            // probes stay failures.
-            PathState folder = observeDirectory(bundleDir);
-            PathState manifest = observeFile(Path.Combine(bundleDir, "PackageContents.xml"));
-            if (folder == PathState.Missing)
-            {
-                if (manifest != PathState.Missing)
-                {
-                    ConnectorLog.Write("WARN", $"Verificação da remoção elevada inconsistente para {SafeName(bundleDir)}.");
-                    return new ElevatedRemovalResult(ElevatedRemovalOutcome.Failed, ElevatedRemovalBlockReason.Unknown);
-                }
-
-                ConnectorLog.Write("INFO", $"Remoção elevada concluída: {SafeName(bundleDir)}.");
-                return new ElevatedRemovalResult(ElevatedRemovalOutcome.Removed, ElevatedRemovalBlockReason.None);
-            }
-
-            if (folder == PathState.Unknown || manifest == PathState.Unknown)
-            {
-                ConnectorLog.Write("WARN", $"Verificação da remoção elevada inconclusiva para {SafeName(bundleDir)} (saída {exitCode}).");
-                return new ElevatedRemovalResult(ElevatedRemovalOutcome.Failed, MapBlockReason(exitCode));
-            }
-
-            if (manifest == PathState.Missing)
-            {
-                ConnectorLog.Write("INFO", $"Bundle desativado pela remoção elevada; pasta residual mantida: {SafeName(bundleDir)}.");
-                return new ElevatedRemovalResult(ElevatedRemovalOutcome.Disabled, MapBlockReason(exitCode));
-            }
-
-            if (exitCode == 20)
-            {
-                ConnectorLog.Write("WARN", $"Auxiliar elevado recusou caminho ou identidade de {SafeName(bundleDir)}.");
-                return new ElevatedRemovalResult(ElevatedRemovalOutcome.Rejected, ElevatedRemovalBlockReason.Rejected);
-            }
-
-            return new ElevatedRemovalResult(ElevatedRemovalOutcome.Blocked, MapBlockReason(exitCode));
+            ConnectorLog.Write("INFO", $"Remoção elevada concluída: {SafeName(bundleDir)}.");
+            return new ElevatedRemovalResult(ElevatedRemovalOutcome.Removed, ElevatedRemovalBlockReason.None);
         }
-        finally
+
+        if (folder == PathState.Unknown || manifest == PathState.Unknown)
         {
-            TryDeleteTempFile(armedSignalPath);
+            ConnectorLog.Write("WARN", $"Verificação da remoção elevada inconclusiva para {SafeName(bundleDir)} (saída {exitCode}).");
+            return new ElevatedRemovalResult(ElevatedRemovalOutcome.Failed, MapBlockReason(exitCode));
         }
+
+        if (manifest == PathState.Missing)
+        {
+            ConnectorLog.Write("INFO", $"Bundle desativado pela remoção elevada; pasta residual mantida: {SafeName(bundleDir)}.");
+            return new ElevatedRemovalResult(ElevatedRemovalOutcome.Disabled, MapBlockReason(exitCode));
+        }
+
+        if (exitCode == 20)
+        {
+            ConnectorLog.Write("WARN", $"Auxiliar elevado recusou caminho ou identidade de {SafeName(bundleDir)}.");
+            return new ElevatedRemovalResult(ElevatedRemovalOutcome.Rejected, ElevatedRemovalBlockReason.Rejected);
+        }
+
+        return new ElevatedRemovalResult(ElevatedRemovalOutcome.Blocked, MapBlockReason(exitCode));
+    }
+
+    /// <summary>
+    /// Resolves a helper whose initial phase timed out without exiting or writing a signal file.
+    /// If <c>PackageContents.xml</c> is already gone, the plugin is disabled and the running
+    /// helper is treated as <see cref="ElevatedRemovalOutcome.Armed"/> (with <c>CompletionTask = null</c>)
+    /// rather than blocking <c>IsOperationBusy</c> for hours. Only when the manifest is still
+    /// present is the helper classified as genuinely <see cref="ElevatedRemovalOutcome.InProgress"/>.
+    /// </summary>
+    private static ElevatedRemovalResult HandleTimedOutHelper(
+        string bundleDir,
+        Func<string, PathState> observeDirectory,
+        Func<string, PathState> observeFile,
+        HelperStillRunningException ex)
+    {
+        PathState folder = observeDirectory(bundleDir);
+        PathState manifest = observeFile(Path.Combine(bundleDir, "PackageContents.xml"));
+        if (folder == PathState.Missing && manifest == PathState.Missing)
+        {
+            ConnectorLog.Write("INFO", $"Remoção elevada concluída durante a verificação de tempo limite: {SafeName(bundleDir)}.");
+            return new ElevatedRemovalResult(ElevatedRemovalOutcome.Removed, ElevatedRemovalBlockReason.None);
+        }
+
+        if (folder == PathState.Present && manifest == PathState.Missing)
+        {
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            int? helperPid = ex.HelperPid.HasValue && ex.HelperPid.Value > 0 ? ex.HelperPid : null;
+            ConnectorLog.Write("INFO", $"Manifesto já removido com auxiliar ativo para {SafeName(bundleDir)}; tratando como limpeza armada sem bloquear a UI.");
+            return new ElevatedRemovalResult(
+                ElevatedRemovalOutcome.Armed,
+                ElevatedRemovalBlockReason.Locked,
+                completionTask: null,
+                armedHelperPid: helperPid,
+                armedAtUtc: now,
+                armedExpiresAtUtc: now.AddSeconds(ResidentTimeoutSeconds));
+        }
+
+        ConnectorLog.Write("WARN", $"Auxiliar elevado continua em execução para {SafeName(bundleDir)}; aguardando término.");
+        return new ElevatedRemovalResult(ElevatedRemovalOutcome.InProgress, ElevatedRemovalBlockReason.InProgress, ex.CompletionTask);
     }
 
     /// <summary>
@@ -974,19 +1177,19 @@ finally {
     internal sealed class HelperArmedException : Exception
     {
         /// <summary>Creates the armed signal with resident process metadata.</summary>
-        /// <param name="helperPid">OS process id of the resident elevated helper.</param>
+        /// <param name="helperPid">OS process id of the resident elevated helper, when available.</param>
         /// <param name="armedAtUtc">When the helper armed itself (UTC).</param>
         /// <param name="armedExpiresAtUtc">When the helper's resident lifetime expires (UTC).</param>
-        public HelperArmedException(int helperPid, DateTimeOffset armedAtUtc, DateTimeOffset armedExpiresAtUtc)
+        public HelperArmedException(int? helperPid, DateTimeOffset armedAtUtc, DateTimeOffset armedExpiresAtUtc)
             : base("Auxiliar elevado armado aguardando fechamento do Revit.")
         {
-            HelperPid = helperPid;
+            HelperPid = helperPid.HasValue && helperPid.Value > 0 ? helperPid : null;
             ArmedAtUtc = armedAtUtc;
             ArmedExpiresAtUtc = armedExpiresAtUtc;
         }
 
-        /// <summary>OS process id of the resident elevated helper.</summary>
-        public int HelperPid { get; }
+        /// <summary>OS process id of the resident elevated helper, when known.</summary>
+        public int? HelperPid { get; }
 
         /// <summary>When the helper armed itself (UTC).</summary>
         public DateTimeOffset ArmedAtUtc { get; }
@@ -1006,14 +1209,23 @@ finally {
         /// <param name="message">Diagnostic message.</param>
         /// <param name="completionTask">Task completing when the process exits, if available.</param>
         /// <param name="inner">Optional inner exception from <see cref="Process.Kill"/>.</param>
-        public HelperStillRunningException(string message, System.Threading.Tasks.Task? completionTask = null, Exception? inner = null)
+        /// <param name="helperPid">OS process id of the still-running helper, when known.</param>
+        public HelperStillRunningException(
+            string message,
+            System.Threading.Tasks.Task? completionTask = null,
+            Exception? inner = null,
+            int? helperPid = null)
             : base(message, inner)
         {
             CompletionTask = completionTask;
+            HelperPid = helperPid.HasValue && helperPid.Value > 0 ? helperPid : null;
         }
 
         /// <summary>Completes once the background helper process exits.</summary>
         public System.Threading.Tasks.Task? CompletionTask { get; }
+
+        /// <summary>OS process id of the still-running helper, when known.</summary>
+        public int? HelperPid { get; }
     }
 
     /// <summary>Outcome of waiting for the helper's initial phase (exit, armed, or timed out).</summary>
@@ -1112,12 +1324,13 @@ finally {
 
     private static int StartElevated(ProcessStartInfo startInfo)
     {
-        return StartElevatedWithSignal(startInfo, armedSignalPath: null, ResidentTimeoutSeconds);
+        return StartElevatedWithSignal(startInfo, armedSignalPath: null, isManifestMissing: null, ResidentTimeoutSeconds);
     }
 
     private static int StartElevatedWithSignal(
         ProcessStartInfo startInfo,
         string? armedSignalPath,
+        Func<bool>? isManifestMissing,
         int residentTimeoutSeconds)
     {
         Process? process = Process.Start(startInfo);
@@ -1126,6 +1339,7 @@ finally {
             return -1;
         }
 
+        int? helperPid = TryGetProcessId(process);
         bool transferOwnership = false;
         try
         {
@@ -1152,7 +1366,19 @@ finally {
                     now.AddSeconds(Math.Max(1, residentTimeoutSeconds)));
             }
 
-            // Initial phase timed out without exit or armed signal: treat as a hung helper.
+            // If the manifest is already gone when the initial timeout expires (for instance when
+            // the signal file could not be written or read), never kill the helper — it is already
+            // resident waiting for Revit. Detach cleanly as Armed so the UI stays responsive.
+            if (isManifestMissing != null && isManifestMissing())
+            {
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                throw new HelperArmedException(
+                    helperPid,
+                    now,
+                    now.AddSeconds(Math.Max(1, residentTimeoutSeconds)));
+            }
+
+            // Initial phase timed out without exit, armed signal, or manifest removal: treat as hung.
             Exception? killError = null;
             try
             {
@@ -1203,7 +1429,8 @@ finally {
             throw new HelperStillRunningException(
                 "O auxiliar elevado continua em execução após o tempo limite.",
                 completion,
-                killError);
+                killError,
+                helperPid);
         }
         finally
         {
@@ -1214,32 +1441,12 @@ finally {
         }
     }
 
-    private static string? TryCreateArmedSignalFile(string? pendingFilePath)
+    private static int? TryGetProcessId(Process process)
     {
         try
         {
-            string? dir = null;
-            if (!string.IsNullOrWhiteSpace(pendingFilePath))
-            {
-                dir = Path.GetDirectoryName(Path.GetFullPath(pendingFilePath!));
-            }
-
-            if (string.IsNullOrWhiteSpace(dir))
-            {
-                dir = Path.GetTempPath();
-            }
-
-            if (!Directory.Exists(dir))
-            {
-                Directory.CreateDirectory(dir!);
-            }
-
-            string path = Path.Combine(dir!, ".uninstall-arm-" + Guid.NewGuid().ToString("N") + ".tmp");
-            using (new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite))
-            {
-            }
-
-            return path;
+            int id = process.Id;
+            return id > 0 ? id : (int?)null;
         }
         catch
         {
@@ -1257,7 +1464,16 @@ finally {
 
         try
         {
-            using var stream = new FileStream(signalPath!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            if (PathProbe.IsReparsePoint(signalPath!))
+            {
+                return false;
+            }
+
+            using var stream = new FileStream(
+                signalPath!,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
             if (stream.Length == 0 || stream.Length > 128)
             {
                 return false;
@@ -1269,26 +1485,6 @@ finally {
         catch
         {
             return false;
-        }
-    }
-
-    private static void TryDeleteTempFile(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return;
-        }
-
-        try
-        {
-            if (File.Exists(path))
-            {
-                File.Delete(path!);
-            }
-        }
-        catch
-        {
-            // Best-effort cleanup of the handshake file.
         }
     }
 
