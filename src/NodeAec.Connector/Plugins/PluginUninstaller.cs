@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -8,6 +9,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using NodeAec.Connector.Config;
 using NodeAec.Connector.Diagnostics;
@@ -29,7 +31,7 @@ internal enum UninstallOutcome
 
     /// <summary>
     /// The bundle remains because Windows denied the deletion (ACL): the removal is recorded and
-    /// the panel offers "Remover como administrador".
+    /// the 1-click flow (or the recovery action) elevates to finish it.
     /// </summary>
     PermissionDenied,
 
@@ -109,29 +111,36 @@ internal static class PendingUninstallReasons
 /// </summary>
 internal static class PendingUninstallMessages
 {
+    /// <summary>Recovery button label when an armed cleanup did not survive or came from an earlier version.</summary>
+    internal const string CompleteUninstallButtonLabel = "Concluir desinstalação";
+
+    /// <summary>Manifest removed and the resident elevated helper is armed waiting for Revit to close.</summary>
+    internal const string ArmedCleanup =
+        "Desinstalando — feche o Revit para concluir. O plugin não será mais carregado.";
+
     /// <summary>Permission denied while the manifest may still make the plugin load.</summary>
     internal const string Permission =
-        "A remoção precisa de permissão de administrador. Use \"Remover como administrador\" para concluir.";
+        "A remoção precisa de permissão de administrador. Clique em \"Concluir desinstalação\" para finalizar.";
 
     /// <summary>Permission denied after the manifest was already removed (plugin disabled).</summary>
     internal const string PermissionDisabled =
-        "O plugin não será mais carregado pelo Revit. A pasta restante continua protegida pela permissão de máquina: use \"Remover como administrador\" novamente para apagá-la.";
+        "O plugin não será mais carregado pelo Revit. A pasta restante precisa de permissão de administrador: clique em \"Concluir desinstalação\" para finalizar.";
 
     /// <summary>Files locked by Revit, manifest still present.</summary>
     internal const string Locked =
         "Feche o Revit para concluir a desinstalação. O plugin será removido na próxima abertura.";
 
-    /// <summary>Files locked by Revit after the manifest was removed (plugin disabled).</summary>
+    /// <summary>Files locked by Revit after the manifest was removed, when resident cleanup is not active.</summary>
     internal const string LockedDisabled =
-        "O plugin não será mais carregado pelo Revit. Feche e reabra o Revit e use \"Remover como administrador\" novamente para apagar a pasta restante.";
+        "O plugin não será mais carregado pelo Revit. A remoção automática não pôde ser concluída; clique em \"Concluir desinstalação\" para finalizar.";
 
     /// <summary>Locked residual in a per-user folder, where the helper is not offered.</summary>
     internal const string LockedDisabledWithoutElevation =
-        "O plugin não será mais carregado pelo Revit. Feche e reabra o Revit para remover a pasta restante.";
+        "O plugin não será mais carregado pelo Revit. Feche o Revit para remover a pasta restante na próxima abertura.";
 
-    /// <summary>Residual machine folder after the helper disabled the manifest.</summary>
+    /// <summary>Residual machine folder after the helper disabled the manifest without arming resident cleanup.</summary>
     internal const string MachineResidual =
-        "O plugin foi desativado e não será mais carregado. A pasta restante continua protegida pela permissão de máquina: feche e reabra o Revit e use \"Remover como administrador\" novamente para apagá-la.";
+        "O plugin não será mais carregado pelo Revit. A remoção automática não pôde ser concluída; clique em \"Concluir desinstalação\" para finalizar.";
 
     /// <summary>One copy was removed, but another copy/entry of the same product remains.</summary>
     internal const string CopyRemovedStillPending =
@@ -141,13 +150,13 @@ internal static class PendingUninstallMessages
     internal const string CannotConfirmAllCopies =
         "Uma cópia foi removida, mas não foi possível confirmar que todas as cópias foram apagadas. Verifique o painel e tente novamente.";
 
-    /// <summary>Unclassified failure; the elevation action is the remaining path.</summary>
+    /// <summary>Unclassified failure; the recovery action is the remaining path.</summary>
     internal const string Unknown =
-        "A remoção não foi concluída. Use \"Remover como administrador\" para concluir ou tente novamente.";
+        "A remoção não foi concluída. Clique em \"Concluir desinstalação\" para tentar novamente.";
 
     /// <summary>Unclassified failure after the manifest was removed.</summary>
     internal const string UnknownDisabled =
-        "O plugin não será mais carregado pelo Revit. Feche e reabra o Revit e use \"Remover como administrador\" novamente para apagar a pasta restante.";
+        "O plugin não será mais carregado pelo Revit. A remoção automática não pôde ser concluída; clique em \"Concluir desinstalação\" para finalizar.";
 
     /// <summary>Pending removal recorded in memory but not persisted for the next start.</summary>
     internal const string PersistFailed =
@@ -177,9 +186,9 @@ internal static class PendingUninstallMessages
     internal const string HelperUnavailable =
         "O auxiliar de remoção como administrador (Windows PowerShell) não está disponível neste computador.";
 
-    /// <summary>The elevated helper timed out and is still running in the background.</summary>
+    /// <summary>The elevated helper timed out during its initial phase and is still running in the background.</summary>
     internal const string InProgress =
-        "A remoção como administrador ainda está em andamento em segundo plano. Aguarde a conclusão antes de tentar novamente.";
+        "A desinstalação ainda está em andamento em segundo plano. Aguarde a conclusão antes de tentar novamente.";
 
     /// <summary>The pending queue file could not be read; existing entries were preserved on disk.</summary>
     internal const string QueueReadFailed =
@@ -323,6 +332,18 @@ internal sealed class PendingUninstallEntry
     /// <summary>Whether <c>PackageContents.xml</c> was observed missing (plugin disabled).</summary>
     [JsonPropertyName("manifestRemoved")]
     public bool ManifestRemoved { get; set; }
+
+    /// <summary>OS process id of the resident elevated helper armed to finish cleanup when Revit exits, if any.</summary>
+    [JsonPropertyName("armedHelperPid")]
+    public int? ArmedHelperPid { get; set; }
+
+    /// <summary>When the resident elevated helper was armed (UTC), if any.</summary>
+    [JsonPropertyName("armedAtUtc")]
+    public DateTimeOffset? ArmedAtUtc { get; set; }
+
+    /// <summary>When the resident elevated helper's maximum lifetime expires (UTC), if any.</summary>
+    [JsonPropertyName("armedExpiresAtUtc")]
+    public DateTimeOffset? ArmedExpiresAtUtc { get; set; }
 }
 
 /// <summary>Result of reading <c>pending-uninstalls.json</c>, distinguishing absence from read/parse errors.</summary>
@@ -700,13 +721,19 @@ internal static class PendingUninstallStore
                     }
 
                     // A re-request for an already pending bundle keeps the original time and diagnostic
-                    // counter but adopts the freshest reason/manifest observation.
+                    // counter but adopts the freshest reason/manifest/armed observation.
                     var current = merged.FirstOrDefault(existing =>
                         string.Equals(Key(existing), key, StringComparison.OrdinalIgnoreCase));
                     if (current != null)
                     {
                         current.Reason = entry.Reason ?? current.Reason;
                         current.ManifestRemoved = current.ManifestRemoved || entry.ManifestRemoved;
+                        if (entry.ArmedHelperPid.HasValue)
+                        {
+                            current.ArmedHelperPid = entry.ArmedHelperPid;
+                            current.ArmedAtUtc = entry.ArmedAtUtc;
+                            current.ArmedExpiresAtUtc = entry.ArmedExpiresAtUtc;
+                        }
                     }
                 }
 
@@ -998,8 +1025,8 @@ internal static class PendingUninstallStore
 /// an allowed root whose <c>NodeAec.product.json</c> names the product) are ever touched; the
 /// Connector's own bundle is refused. <c>PackageContents.xml</c> is removed before the recursive
 /// deletion so a loaded DLL cannot keep the plugin loading. A failure is always recorded with its
-/// cause and never silently discarded. No WPF, Revit, network or elevation: the explicit
-/// "Remover como administrador" action lives in the UI and calls <see cref="ElevatedBundleRemover"/>.
+/// cause and never silently discarded. No WPF, Revit, network or elevation: the elevated
+/// 1-click and recovery flows live in <see cref="OneClickUninstallWorkflow"/> and call <see cref="ElevatedBundleRemover"/>.
 /// </summary>
 internal static class PluginUninstaller
 {
@@ -1333,10 +1360,18 @@ internal static class PluginUninstaller
                     }
 
                     // Every failed replay is a diagnostic event only: the entry is never dropped
-                    // because of the counter (an ACL denial does not heal by itself).
+                    // because of the counter (an ACL denial does not heal by itself). Clear any
+                    // stale armed metadata when the resident helper is no longer alive.
                     entry.Attempts = BumpAttempts(entry.Attempts);
                     entry.Reason = reason;
                     entry.ManifestRemoved = entry.ManifestRemoved || manifestRemoved;
+                    if (entry.ArmedHelperPid.HasValue &&
+                        !PendingElevationSelector.IsArmedCleanupAlive(entry, DateTimeOffset.UtcNow))
+                    {
+                        entry.ArmedHelperPid = null;
+                        entry.ArmedAtUtc = null;
+                        entry.ArmedExpiresAtUtc = null;
+                    }
                     keptFromSnapshot++;
                     outcomes[key] = ReplayEntryOutcome.Keep(entry);
                     ConnectorLog.Write(
@@ -2120,27 +2155,30 @@ internal static class PluginUninstaller
     }
 }
 
-/// <summary>Evaluation of one pending bundle copy for the administrator removal action (F4/F9).</summary>
+/// <summary>Evaluation of one pending bundle copy for the recovery or armed state (F4/F9).</summary>
 internal sealed class PendingCopyEvaluation
 {
     /// <summary>Creates a per-copy evaluation.</summary>
     /// <param name="entry">Pending queue entry.</param>
     /// <param name="displayName">Safe folder basename shown in UI (never an absolute path).</param>
-    /// <param name="canElevate">Whether the administrator helper may be offered for this copy.</param>
+    /// <param name="canElevate">Whether the recovery elevated action should be offered for this copy.</param>
     /// <param name="isRefused">Whether this copy is refused because of missing/invalid identity or scope.</param>
     /// <param name="statusMessage">Display-ready pt-BR reason or instruction for this copy.</param>
+    /// <param name="isArmed">Whether a resident elevated helper is currently alive and waiting for Revit to exit.</param>
     public PendingCopyEvaluation(
         PendingUninstallEntry entry,
         string displayName,
         bool canElevate,
         bool isRefused,
-        string statusMessage)
+        string statusMessage,
+        bool isArmed = false)
     {
         Entry = entry;
         DisplayName = displayName;
         CanElevate = canElevate;
         IsRefused = isRefused;
         StatusMessage = statusMessage;
+        IsArmed = isArmed;
     }
 
     /// <summary>Pending queue entry.</summary>
@@ -2149,11 +2187,14 @@ internal sealed class PendingCopyEvaluation
     /// <summary>Safe folder basename (e.g. <c>Sample.bundle</c>).</summary>
     public string DisplayName { get; }
 
-    /// <summary>Whether the administrator action is currently available for this copy.</summary>
+    /// <summary>Whether the recovery elevated action is currently offered for this copy.</summary>
     public bool CanElevate { get; }
 
     /// <summary>Whether this copy was refused by the path/identity guard.</summary>
     public bool IsRefused { get; }
+
+    /// <summary>Whether a live resident elevated helper is armed to finish deleting this copy when Revit exits.</summary>
+    public bool IsArmed { get; }
 
     /// <summary>Display-ready pt-BR reason or next action for this copy.</summary>
     public string StatusMessage { get; }
@@ -2161,21 +2202,28 @@ internal sealed class PendingCopyEvaluation
 
 /// <summary>
 /// Evaluates every pending copy of a product independently so one unrecoverable or refused copy
-/// never blocks the administrator action on another valid copy of the same product (F4/F9).
+/// never blocks the recovery action on another valid copy of the same product (F4/F9). Also
+/// distinguishes a live resident armed cleanup (no recovery button needed) from a dead, expired,
+/// or legacy pending entry (single recovery button offered).
 /// </summary>
 internal static class PendingElevationSelector
 {
     /// <summary>
-    /// Evaluates each pending entry against <paramref name="machineRoot"/> and helper availability.
+    /// Evaluates each pending entry against <paramref name="machineRoot"/>, helper availability,
+    /// and resident-helper liveness.
     /// </summary>
     /// <param name="entries">Pending entries for one product.</param>
     /// <param name="machineRoot">Fixed machine <c>ApplicationPlugins</c> root.</param>
     /// <param name="helperAvailable">Whether the Windows PowerShell helper is available.</param>
+    /// <param name="now">Optional current UTC time (deterministic seam for tests).</param>
+    /// <param name="isProcessAlive">Optional OS process liveness probe (deterministic seam for tests).</param>
     /// <returns>One evaluation per non-null entry, in input order.</returns>
     internal static IReadOnlyList<PendingCopyEvaluation> Evaluate(
         IEnumerable<PendingUninstallEntry>? entries,
         string machineRoot,
-        bool helperAvailable)
+        bool helperAvailable,
+        DateTimeOffset? now = null,
+        Func<int, DateTimeOffset?, bool>? isProcessAlive = null)
     {
         var result = new List<PendingCopyEvaluation>();
         if (entries == null)
@@ -2183,6 +2231,7 @@ internal static class PendingElevationSelector
             return result;
         }
 
+        DateTimeOffset currentUtc = now ?? DateTimeOffset.UtcNow;
         foreach (var entry in entries)
         {
             if (entry == null)
@@ -2201,7 +2250,8 @@ internal static class PendingElevationSelector
                     displayName,
                     canElevate: false,
                     isRefused: normalizedReason == PendingUninstallReasons.Rejected,
-                    statusMessage: PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, elevationAvailable: false)));
+                    statusMessage: PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, elevationAvailable: false),
+                    isArmed: false));
                 continue;
             }
 
@@ -2213,7 +2263,20 @@ internal static class PendingElevationSelector
                     displayName,
                     canElevate: false,
                     isRefused: true,
-                    statusMessage: PendingUninstallMessages.Describe(PendingUninstallReasons.Rejected, entry.ManifestRemoved, elevationAvailable: false)));
+                    statusMessage: PendingUninstallMessages.Describe(PendingUninstallReasons.Rejected, entry.ManifestRemoved, elevationAvailable: false),
+                    isArmed: false));
+                continue;
+            }
+
+            if (IsArmedCleanupAlive(entry, currentUtc, isProcessAlive))
+            {
+                result.Add(new PendingCopyEvaluation(
+                    entry,
+                    displayName,
+                    canElevate: false,
+                    isRefused: false,
+                    statusMessage: PendingUninstallMessages.ArmedCleanup,
+                    isArmed: true));
                 continue;
             }
 
@@ -2224,7 +2287,8 @@ internal static class PendingElevationSelector
                     displayName,
                     canElevate: false,
                     isRefused: false,
-                    statusMessage: PendingUninstallMessages.HelperUnavailable));
+                    statusMessage: PendingUninstallMessages.HelperUnavailable,
+                    isArmed: false));
                 continue;
             }
 
@@ -2233,14 +2297,105 @@ internal static class PendingElevationSelector
                 displayName,
                 canElevate: true,
                 isRefused: false,
-                statusMessage: PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, elevationAvailable: true)));
+                statusMessage: PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, elevationAvailable: true),
+                isArmed: false));
         }
 
         return result;
     }
 
     /// <summary>
-    /// Picks the first actionable copy that can be elevated, skipping any refused or non-elevatable copies.
+    /// Whether a pending entry currently has a live, non-expired resident elevated helper armed
+    /// to delete the bundle folder as soon as Revit exits.
+    /// </summary>
+    /// <param name="entry">Pending queue entry.</param>
+    /// <param name="now">Current UTC time.</param>
+    /// <param name="isProcessAlive">Optional process liveness probe (defaults to OS PowerShell check).</param>
+    /// <returns><c>true</c> only when the manifest is removed, the armed window has not expired, and the helper process is alive.</returns>
+    internal static bool IsArmedCleanupAlive(
+        PendingUninstallEntry? entry,
+        DateTimeOffset now,
+        Func<int, DateTimeOffset?, bool>? isProcessAlive = null)
+    {
+        if (entry == null ||
+            !entry.ManifestRemoved ||
+            !entry.ArmedHelperPid.HasValue ||
+            entry.ArmedHelperPid.Value <= 0 ||
+            !entry.ArmedExpiresAtUtc.HasValue ||
+            now >= entry.ArmedExpiresAtUtc.Value)
+        {
+            return false;
+        }
+
+        Func<int, DateTimeOffset?, bool> probe = isProcessAlive ?? IsPowerShellProcessAlive;
+        try
+        {
+            return probe(entry.ArmedHelperPid.Value, entry.ArmedAtUtc);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Checks whether <paramref name="pid"/> belongs to a live Windows PowerShell process started
+    /// near <paramref name="armedAtUtc"/> (defending against PID reuse after reboot/logoff).
+    /// </summary>
+    private static bool IsPowerShellProcessAlive(int pid, DateTimeOffset? armedAtUtc)
+    {
+        try
+        {
+            using Process process = Process.GetProcessById(pid);
+            if (process.HasExited)
+            {
+                return false;
+            }
+
+            if (!string.Equals(process.ProcessName, "powershell", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (armedAtUtc.HasValue)
+            {
+                try
+                {
+                    DateTimeOffset startedUtc = new DateTimeOffset(process.StartTime.ToUniversalTime(), TimeSpan.Zero);
+                    if (Math.Abs((startedUtc - armedAtUtc.Value).TotalMinutes) > 5.0)
+                    {
+                        return false;
+                    }
+                }
+                catch (Win32Exception)
+                {
+                    // Reading StartTime across elevation boundaries can fail on Windows; ProcessName
+                    // + non-expired ArmedExpiresAtUtc remain valid checks.
+                }
+                catch (InvalidOperationException)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Picks the first actionable copy that can be elevated, skipping any armed, refused, or non-elevatable copies.
     /// </summary>
     /// <param name="evaluations">Evaluations from <see cref="Evaluate"/>.</param>
     /// <returns>The first actionable evaluation, or <c>null</c> when none can be elevated.</returns>
@@ -2312,5 +2467,333 @@ internal static class PendingElevationSelector
         {
             return "(bundle)";
         }
+    }
+}
+
+/// <summary>High-level outcome of the 1-click uninstall flow (local + automatic elevation).</summary>
+internal enum OneClickUninstallOutcome
+{
+    /// <summary>Every managed bundle of the product was deleted immediately.</summary>
+    Removed,
+
+    /// <summary>The manifest was removed and the resident elevated helper is armed waiting for Revit to close.</summary>
+    Armed,
+
+    /// <summary>At least one bundle remains pending without an active resident helper (e.g. per-user lock or recovery needed).</summary>
+    PendingRecovery,
+
+    /// <summary>The user declined UAC before any file or queue state was modified.</summary>
+    Cancelled,
+
+    /// <summary>The elevated helper timed out during its initial phase and is still running in the background.</summary>
+    InProgress,
+
+    /// <summary>No managed bundle of the product was found.</summary>
+    NotFound,
+
+    /// <summary>The uninstall could not complete or could not be verified.</summary>
+    Failed,
+}
+
+/// <summary>Result of a 1-click uninstall attempt across local and elevated paths.</summary>
+internal sealed class OneClickUninstallResult
+{
+    /// <summary>Creates a 1-click uninstall result.</summary>
+    /// <param name="outcome">Final outcome for the UI.</param>
+    /// <param name="message">Display-ready pt-BR feedback message.</param>
+    /// <param name="pendingEntries">Pending entries that must remain visible in the UI.</param>
+    /// <param name="completionTask">Optional task when <paramref name="outcome"/> is <see cref="OneClickUninstallOutcome.InProgress"/>.</param>
+    /// <param name="persistFailed">Whether any queue persistence step failed.</param>
+    public OneClickUninstallResult(
+        OneClickUninstallOutcome outcome,
+        string message,
+        IReadOnlyList<PendingUninstallEntry>? pendingEntries = null,
+        Task? completionTask = null,
+        bool persistFailed = false)
+    {
+        Outcome = outcome;
+        Message = message;
+        PendingEntries = pendingEntries ?? Array.Empty<PendingUninstallEntry>();
+        CompletionTask = completionTask;
+        PersistFailed = persistFailed;
+    }
+
+    /// <summary>Final outcome for the UI.</summary>
+    public OneClickUninstallOutcome Outcome { get; }
+
+    /// <summary>Display-ready pt-BR feedback message.</summary>
+    public string Message { get; }
+
+    /// <summary>Pending entries that must stay visible in the UI.</summary>
+    public IReadOnlyList<PendingUninstallEntry> PendingEntries { get; }
+
+    /// <summary>Non-null only when <see cref="Outcome"/> is <see cref="OneClickUninstallOutcome.InProgress"/> (never for <see cref="OneClickUninstallOutcome.Armed"/>).</summary>
+    public Task? CompletionTask { get; }
+
+    /// <summary>Whether any queue write/cleanup step failed.</summary>
+    public bool PersistFailed { get; }
+}
+
+/// <summary>
+/// Pure headless orchestrator for the 1-click uninstall flow: tries local removal first (0 UAC for
+/// unlocked per-user bundles), and automatically runs the single elevated helper for any eligible
+/// machine bundle without requiring a second click or confirmation dialog.
+/// </summary>
+internal static class OneClickUninstallWorkflow
+{
+    /// <summary>Maps an elevated helper block reason to the persisted pending reason.</summary>
+    /// <param name="reason">Helper block reason.</param>
+    /// <returns>Persisted reason string.</returns>
+    internal static string ReasonForBlock(ElevatedRemovalBlockReason reason)
+    {
+        switch (reason)
+        {
+            case ElevatedRemovalBlockReason.PermissionDenied:
+                return PendingUninstallReasons.Permission;
+            case ElevatedRemovalBlockReason.Locked:
+                return PendingUninstallReasons.Locked;
+            case ElevatedRemovalBlockReason.Rejected:
+                return PendingUninstallReasons.Rejected;
+            default:
+                return PendingUninstallReasons.Unknown;
+        }
+    }
+
+    /// <summary>
+    /// Executes the full 1-click uninstall for <paramref name="slug"/>: local removal first, then
+    /// automatic elevation for every actionable machine bundle. Cancelling UAC on untouched
+    /// machine bundles rolls back the newly recorded pending entries so nothing changes.
+    /// </summary>
+    /// <param name="slug">Product slug.</param>
+    /// <param name="roots">Trusted ApplicationPlugins roots.</param>
+    /// <param name="machineRoot">Fixed machine ApplicationPlugins root.</param>
+    /// <param name="pendingFilePath">Path to <c>pending-uninstalls.json</c>.</param>
+    /// <param name="helperAvailable">Whether the OS Windows PowerShell helper is available.</param>
+    /// <param name="uninstallLocal">Optional local uninstall seam (defaults to <see cref="PluginUninstaller.Uninstall"/>).</param>
+    /// <param name="removeElevated">Optional elevated removal seam (defaults to <see cref="ElevatedBundleRemover.Remove"/>).</param>
+    /// <param name="observeManifest">Optional manifest file probe (defaults to <see cref="PathProbe.ObserveFile"/>).</param>
+    /// <returns>The aggregated 1-click outcome for the UI.</returns>
+    internal static OneClickUninstallResult Execute(
+        string slug,
+        IEnumerable<string> roots,
+        string machineRoot,
+        string pendingFilePath,
+        bool helperAvailable,
+        Func<string, IEnumerable<string>, string, UninstallResult>? uninstallLocal = null,
+        Func<string, string, string, string?, ElevatedRemovalResult>? removeElevated = null,
+        Func<string, PathState>? observeManifest = null)
+    {
+        var runLocal = uninstallLocal ?? ((s, r, p) => PluginUninstaller.Uninstall(s, r, p));
+        var runElevated = removeElevated ?? ((dir, s, root, p) => ElevatedBundleRemover.Remove(dir, s, root, p));
+        var probeFile = observeManifest ?? PathProbe.ObserveFile;
+
+        UninstallResult local = runLocal(slug, roots, pendingFilePath);
+        if (local.Outcome == UninstallOutcome.Removed)
+        {
+            return new OneClickUninstallResult(OneClickUninstallOutcome.Removed, local.Message);
+        }
+
+        if (local.Outcome == UninstallOutcome.NotFound)
+        {
+            return new OneClickUninstallResult(OneClickUninstallOutcome.NotFound, local.Message);
+        }
+
+        if (local.Outcome == UninstallOutcome.Failed)
+        {
+            return new OneClickUninstallResult(OneClickUninstallOutcome.Failed, local.Message, local.PendingEntries);
+        }
+
+        // Local uninstall recorded one or more pending entries (PermissionDenied or PendingRestart).
+        // Automatically elevate eligible machine bundles so the user never clicks a second button.
+        var evaluations = PendingElevationSelector.Evaluate(local.PendingEntries, machineRoot, helperAvailable);
+        var actionable = evaluations.Where(e => e.CanElevate).ToList();
+        if (actionable.Count == 0)
+        {
+            return new OneClickUninstallResult(
+                OneClickUninstallOutcome.PendingRecovery,
+                local.Message,
+                local.PendingEntries);
+        }
+
+        var remaining = new List<PendingUninstallEntry>();
+        foreach (var eval in evaluations)
+        {
+            if (!eval.CanElevate)
+            {
+                remaining.Add(eval.Entry);
+            }
+        }
+
+        int armedCount = 0;
+        int cancelledUntouchedCount = 0;
+        bool persistFailed = false;
+        Task? inProgressTask = null;
+        string? lastRecoveryMessage = null;
+
+        foreach (var eval in actionable)
+        {
+            var entry = eval.Entry;
+            ElevatedRemovalResult elevated = runElevated(entry.BundlePath, entry.Slug, machineRoot, pendingFilePath);
+            switch (elevated.Outcome)
+            {
+                case ElevatedRemovalOutcome.Removed:
+                    if (!PendingUninstallStore.Remove(pendingFilePath, entry.Slug, entry.BundlePath))
+                    {
+                        persistFailed = true;
+                    }
+
+                    break;
+
+                case ElevatedRemovalOutcome.Armed:
+                    entry.Reason = PendingUninstallReasons.Locked;
+                    entry.ManifestRemoved = true;
+                    entry.ArmedHelperPid = elevated.ArmedHelperPid;
+                    entry.ArmedAtUtc = elevated.ArmedAtUtc;
+                    entry.ArmedExpiresAtUtc = elevated.ArmedExpiresAtUtc;
+                    if (!PendingUninstallStore.Update(pendingFilePath, entry, addIfMissing: true))
+                    {
+                        persistFailed = true;
+                    }
+
+                    armedCount++;
+                    remaining.Add(entry);
+                    break;
+
+                case ElevatedRemovalOutcome.Cancelled:
+                    if (!entry.ManifestRemoved)
+                    {
+                        // Nothing on disk was changed for this bundle: roll back the just-added
+                        // pending entry so declining UAC truly leaves nothing changed.
+                        PendingUninstallStore.Remove(pendingFilePath, entry.Slug, entry.BundlePath);
+                        cancelledUntouchedCount++;
+                    }
+                    else
+                    {
+                        remaining.Add(entry);
+                        lastRecoveryMessage = PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, helperAvailable);
+                    }
+
+                    break;
+
+                case ElevatedRemovalOutcome.Disabled:
+                    entry.Reason = ReasonForBlock(elevated.BlockReason);
+                    entry.ManifestRemoved = true;
+                    entry.ArmedHelperPid = null;
+                    entry.ArmedAtUtc = null;
+                    entry.ArmedExpiresAtUtc = null;
+                    if (!PendingUninstallStore.Update(pendingFilePath, entry, addIfMissing: true))
+                    {
+                        persistFailed = true;
+                    }
+
+                    remaining.Add(entry);
+                    lastRecoveryMessage = PendingUninstallMessages.MachineResidual;
+                    break;
+
+                case ElevatedRemovalOutcome.Blocked:
+                {
+                    bool manifestRemoved = probeFile(Path.Combine(entry.BundlePath, "PackageContents.xml")) == PathState.Missing;
+                    entry.Reason = ReasonForBlock(elevated.BlockReason);
+                    entry.ManifestRemoved = entry.ManifestRemoved || manifestRemoved;
+                    entry.ArmedHelperPid = null;
+                    entry.ArmedAtUtc = null;
+                    entry.ArmedExpiresAtUtc = null;
+                    if (!PendingUninstallStore.Update(pendingFilePath, entry, addIfMissing: true))
+                    {
+                        persistFailed = true;
+                    }
+
+                    remaining.Add(entry);
+                    lastRecoveryMessage = PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, helperAvailable);
+                    break;
+                }
+
+                case ElevatedRemovalOutcome.Rejected:
+                {
+                    if (elevated.BlockReason == ElevatedRemovalBlockReason.HelperUnavailable)
+                    {
+                        remaining.Add(entry);
+                        lastRecoveryMessage = PendingUninstallMessages.HelperUnavailable;
+                        break;
+                    }
+
+                    bool manifestRemoved = probeFile(Path.Combine(entry.BundlePath, "PackageContents.xml")) == PathState.Missing;
+                    entry.Reason = PendingUninstallReasons.Rejected;
+                    entry.ManifestRemoved = entry.ManifestRemoved || manifestRemoved;
+                    entry.ArmedHelperPid = null;
+                    entry.ArmedAtUtc = null;
+                    entry.ArmedExpiresAtUtc = null;
+                    if (!PendingUninstallStore.Update(pendingFilePath, entry, addIfMissing: true))
+                    {
+                        persistFailed = true;
+                    }
+
+                    remaining.Add(entry);
+                    lastRecoveryMessage = PendingUninstallMessages.Describe(PendingUninstallReasons.Rejected, entry.ManifestRemoved, elevationAvailable: false);
+                    break;
+                }
+
+                case ElevatedRemovalOutcome.InProgress:
+                    inProgressTask = elevated.CompletionTask;
+                    remaining.Add(entry);
+                    lastRecoveryMessage = PendingUninstallMessages.InProgress;
+                    break;
+
+                default:
+                    remaining.Add(entry);
+                    lastRecoveryMessage = "Não foi possível confirmar o resultado da desinstalação. Verifique o painel e tente novamente.";
+                    break;
+            }
+        }
+
+        if (inProgressTask != null)
+        {
+            return new OneClickUninstallResult(
+                OneClickUninstallOutcome.InProgress,
+                PendingUninstallMessages.InProgress,
+                remaining,
+                completionTask: inProgressTask,
+                persistFailed: persistFailed);
+        }
+
+        if (remaining.Count == 0 && cancelledUntouchedCount > 0 && local.RemovedCount == 0)
+        {
+            return new OneClickUninstallResult(
+                OneClickUninstallOutcome.Cancelled,
+                "A desinstalação foi cancelada. Nenhuma alteração foi feita.");
+        }
+
+        if (remaining.Count == 0)
+        {
+            string msg = persistFailed
+                ? "Plugin desinstalado com sucesso. " + PendingUninstallMessages.PersistFailed
+                : "Plugin desinstalado com sucesso.";
+            return new OneClickUninstallResult(OneClickUninstallOutcome.Removed, msg, persistFailed: persistFailed);
+        }
+
+        if (armedCount > 0 && armedCount == remaining.Count)
+        {
+            string msg = persistFailed
+                ? PendingUninstallMessages.ArmedCleanup + " " + PendingUninstallMessages.PersistFailed
+                : PendingUninstallMessages.ArmedCleanup;
+            return new OneClickUninstallResult(
+                OneClickUninstallOutcome.Armed,
+                msg,
+                remaining,
+                completionTask: null,
+                persistFailed: persistFailed);
+        }
+
+        string recoveryMsg = lastRecoveryMessage ?? PendingUninstallMessages.Describe(remaining, helperAvailable);
+        if (persistFailed)
+        {
+            recoveryMsg += " " + PendingUninstallMessages.PersistFailed;
+        }
+
+        return new OneClickUninstallResult(
+            OneClickUninstallOutcome.PendingRecovery,
+            recoveryMsg,
+            remaining,
+            persistFailed: persistFailed);
     }
 }
