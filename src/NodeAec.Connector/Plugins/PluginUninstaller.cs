@@ -146,6 +146,10 @@ internal static class PendingUninstallMessages
     internal const string CopyRemovedStillPending =
         "Uma cópia foi removida, mas ainda há outra cópia deste plugin instalada. Conclua a remoção pendente para finalizar.";
 
+    /// <summary>One copy was removed, while UAC for another copy was cancelled and rolled back.</summary>
+    internal const string PartialRemovalCancelled =
+        "Uma cópia foi removida, mas a desinstalação de outra cópia foi cancelada. Clique em \"Desinstalar\" novamente se quiser remover a cópia restante.";
+
     /// <summary>One copy was removed, but the inventory could not prove no copy remains.</summary>
     internal const string CannotConfirmAllCopies =
         "Uma cópia foi removida, mas não foi possível confirmar que todas as cópias foram apagadas. Verifique o painel e tente novamente.";
@@ -1199,13 +1203,17 @@ internal static class PluginUninstaller
             }
 
             bool anyPermission = pending.Any(entry => entry.Reason == PendingUninstallReasons.Permission);
-            bool canElevate = pending.Any(entry =>
+            bool hasMachineCandidate = pending.Any(entry =>
                 ElevatedBundleRemover.CanElevate(entry, ElevatedBundleRemover.MachineRoot()));
-            string message = anyPermission
-                ? PendingUninstallMessages.Describe(pending, canElevate)
-                : pending.All(entry => PendingUninstallReasons.Normalize(entry.Reason) == PendingUninstallReasons.Locked)
-                    ? PendingRestartMessage
-                    : PendingUninstallMessages.Describe(pending, canElevate);
+            bool helperAvailable = ElevatedBundleRemover.PowerShellPathResolver() != null;
+            bool canElevate = hasMachineCandidate && helperAvailable;
+            string message = hasMachineCandidate && !helperAvailable
+                ? PendingUninstallMessages.HelperUnavailable
+                : anyPermission
+                    ? PendingUninstallMessages.Describe(pending, canElevate)
+                    : pending.All(entry => PendingUninstallReasons.Normalize(entry.Reason) == PendingUninstallReasons.Locked)
+                        ? PendingRestartMessage
+                        : PendingUninstallMessages.Describe(pending, canElevate);
             if (!saved)
             {
                 message += " " + PendingUninstallMessages.PersistFailed;
@@ -2339,58 +2347,178 @@ internal static class PendingElevationSelector
     }
 
     /// <summary>
+    /// Snapshot of an OS process inspection used to determine whether a resident elevated PowerShell
+    /// helper is still alive without false negatives across elevation/admin-account boundaries.
+    /// </summary>
+    internal readonly struct ProcessInspectionResult
+    {
+        private ProcessInspectionResult(
+            bool exists,
+            bool hasExited,
+            bool accessDenied,
+            string? processName,
+            DateTimeOffset? startTimeUtc,
+            bool startTimeAccessDenied)
+        {
+            Exists = exists;
+            HasExited = hasExited;
+            AccessDenied = accessDenied;
+            ProcessName = processName;
+            StartTimeUtc = startTimeUtc;
+            StartTimeAccessDenied = startTimeAccessDenied;
+        }
+
+        /// <summary>Whether the PID exists in the OS process table.</summary>
+        public bool Exists { get; }
+
+        /// <summary>Whether the process was positively observed as exited.</summary>
+        public bool HasExited { get; }
+
+        /// <summary>Whether the PID exists but access was denied across an elevation/user boundary.</summary>
+        public bool AccessDenied { get; }
+
+        /// <summary>Observed process name when accessible.</summary>
+        public string? ProcessName { get; }
+
+        /// <summary>Observed UTC process start time when accessible.</summary>
+        public DateTimeOffset? StartTimeUtc { get; }
+
+        /// <summary>Whether reading <see cref="Process.StartTime"/> threw Access Denied.</summary>
+        public bool StartTimeAccessDenied { get; }
+
+        /// <summary>Process does not exist or has already exited.</summary>
+        public static ProcessInspectionResult NotFound() =>
+            new ProcessInspectionResult(exists: false, hasExited: true, accessDenied: false, null, null, false);
+
+        /// <summary>PID exists in the OS process table but querying it was denied (elevated/other admin account).</summary>
+        public static ProcessInspectionResult FromAccessDenied() =>
+            new ProcessInspectionResult(exists: true, hasExited: false, accessDenied: true, null, null, true);
+
+        /// <summary>Process is running with an observable name and optional start time.</summary>
+        public static ProcessInspectionResult Running(
+            string processName,
+            DateTimeOffset? startTimeUtc,
+            bool startTimeAccessDenied = false) =>
+            new ProcessInspectionResult(exists: true, hasExited: false, accessDenied: false, processName, startTimeUtc, startTimeAccessDenied);
+    }
+
+    /// <summary>
+    /// Evaluates a <see cref="ProcessInspectionResult"/> against <paramref name="armedAtUtc"/>.
+    /// Rejects missing/exited processes, non-PowerShell recycled PIDs, and PowerShell processes
+    /// started more than 5 minutes away from <paramref name="armedAtUtc"/>. Degrades safely to
+    /// <c>true</c> (avoiding a duplicate UAC) when the PID exists in the OS table but access is
+    /// denied across an elevation/different-admin boundary; the caller's <c>ArmedExpiresAtUtc</c>
+    /// bounds how long this safe degradation lasts.
+    /// </summary>
+    /// <param name="info">Observed process state.</param>
+    /// <param name="armedAtUtc">UTC time when the resident helper armed itself.</param>
+    /// <returns><c>true</c> when the resident helper should be considered alive.</returns>
+    internal static bool EvaluateProcessLiveness(ProcessInspectionResult info, DateTimeOffset? armedAtUtc)
+    {
+        if (!info.Exists || info.HasExited)
+        {
+            return false;
+        }
+
+        if (info.AccessDenied)
+        {
+            return true;
+        }
+
+        if (!string.Equals(info.ProcessName, "powershell", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (armedAtUtc.HasValue && info.StartTimeUtc.HasValue)
+        {
+            if (Math.Abs((info.StartTimeUtc.Value - armedAtUtc.Value).TotalMinutes) > 5.0)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// Checks whether <paramref name="pid"/> belongs to a live Windows PowerShell process started
     /// near <paramref name="armedAtUtc"/> (defending against PID reuse after reboot/logoff).
     /// </summary>
     private static bool IsPowerShellProcessAlive(int pid, DateTimeOffset? armedAtUtc)
     {
+        return EvaluateProcessLiveness(InspectOsProcess(pid), armedAtUtc);
+    }
+
+    private static ProcessInspectionResult InspectOsProcess(int pid)
+    {
         try
         {
             using Process process = Process.GetProcessById(pid);
-            if (process.HasExited)
+            try
             {
-                return false;
-            }
-
-            if (!string.Equals(process.ProcessName, "powershell", StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            if (armedAtUtc.HasValue)
-            {
-                try
+                if (process.HasExited)
                 {
-                    DateTimeOffset startedUtc = new DateTimeOffset(process.StartTime.ToUniversalTime(), TimeSpan.Zero);
-                    if (Math.Abs((startedUtc - armedAtUtc.Value).TotalMinutes) > 5.0)
-                    {
-                        return false;
-                    }
-                }
-                catch (Win32Exception)
-                {
-                    // Reading StartTime across elevation boundaries can fail on Windows; ProcessName
-                    // + non-expired ArmedExpiresAtUtc remain valid checks.
-                }
-                catch (InvalidOperationException)
-                {
-                    return false;
+                    return ProcessInspectionResult.NotFound();
                 }
             }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 5)
+            {
+                // PID exists (GetProcessById succeeded) but belongs to an elevated / different admin
+                // account whose handle cannot be queried by the standard Revit token.
+                return ProcessInspectionResult.FromAccessDenied();
+            }
+            catch (InvalidOperationException)
+            {
+                return ProcessInspectionResult.NotFound();
+            }
 
-            return true;
+            string processName;
+            try
+            {
+                processName = process.ProcessName;
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == 5)
+            {
+                return ProcessInspectionResult.FromAccessDenied();
+            }
+            catch (InvalidOperationException)
+            {
+                return ProcessInspectionResult.NotFound();
+            }
+
+            DateTimeOffset? startedUtc = null;
+            bool startTimeAccessDenied = false;
+            try
+            {
+                startedUtc = new DateTimeOffset(process.StartTime.ToUniversalTime(), TimeSpan.Zero);
+            }
+            catch (Win32Exception)
+            {
+                startTimeAccessDenied = true;
+            }
+            catch (InvalidOperationException)
+            {
+                return ProcessInspectionResult.NotFound();
+            }
+
+            return ProcessInspectionResult.Running(processName, startedUtc, startTimeAccessDenied);
         }
         catch (ArgumentException)
         {
-            return false;
+            return ProcessInspectionResult.NotFound();
         }
         catch (InvalidOperationException)
         {
-            return false;
+            return ProcessInspectionResult.NotFound();
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == 5)
+        {
+            return ProcessInspectionResult.FromAccessDenied();
         }
         catch (Exception)
         {
-            return false;
+            return ProcessInspectionResult.NotFound();
         }
     }
 
@@ -2504,18 +2632,21 @@ internal sealed class OneClickUninstallResult
     /// <param name="pendingEntries">Pending entries that must remain visible in the UI.</param>
     /// <param name="completionTask">Optional task when <paramref name="outcome"/> is <see cref="OneClickUninstallOutcome.InProgress"/>.</param>
     /// <param name="persistFailed">Whether any queue persistence step failed.</param>
+    /// <param name="removedCount">Number of bundle copies deleted during this execution (local + elevated).</param>
     public OneClickUninstallResult(
         OneClickUninstallOutcome outcome,
         string message,
         IReadOnlyList<PendingUninstallEntry>? pendingEntries = null,
         Task? completionTask = null,
-        bool persistFailed = false)
+        bool persistFailed = false,
+        int removedCount = 0)
     {
         Outcome = outcome;
         Message = message;
         PendingEntries = pendingEntries ?? Array.Empty<PendingUninstallEntry>();
         CompletionTask = completionTask;
         PersistFailed = persistFailed;
+        RemovedCount = removedCount;
     }
 
     /// <summary>Final outcome for the UI.</summary>
@@ -2532,6 +2663,9 @@ internal sealed class OneClickUninstallResult
 
     /// <summary>Whether any queue write/cleanup step failed.</summary>
     public bool PersistFailed { get; }
+
+    /// <summary>Total number of bundle copies removed during this execution (local + elevated).</summary>
+    public int RemovedCount { get; }
 }
 
 /// <summary>
@@ -2572,6 +2706,8 @@ internal static class OneClickUninstallWorkflow
     /// <param name="uninstallLocal">Optional local uninstall seam (defaults to <see cref="PluginUninstaller.Uninstall"/>).</param>
     /// <param name="removeElevated">Optional elevated removal seam (defaults to <see cref="ElevatedBundleRemover.Remove"/>).</param>
     /// <param name="observeManifest">Optional manifest file probe (defaults to <see cref="PathProbe.ObserveFile"/>).</param>
+    /// <param name="now">Optional current UTC time (deterministic seam for tests).</param>
+    /// <param name="isProcessAlive">Optional OS process liveness probe (deterministic seam for tests).</param>
     /// <returns>The aggregated 1-click outcome for the UI.</returns>
     internal static OneClickUninstallResult Execute(
         string slug,
@@ -2581,16 +2717,34 @@ internal static class OneClickUninstallWorkflow
         bool helperAvailable,
         Func<string, IEnumerable<string>, string, UninstallResult>? uninstallLocal = null,
         Func<string, string, string, string?, ElevatedRemovalResult>? removeElevated = null,
-        Func<string, PathState>? observeManifest = null)
+        Func<string, PathState>? observeManifest = null,
+        DateTimeOffset? now = null,
+        Func<int, DateTimeOffset?, bool>? isProcessAlive = null)
     {
         var runLocal = uninstallLocal ?? ((s, r, p) => PluginUninstaller.Uninstall(s, r, p));
         var runElevated = removeElevated ?? ((dir, s, root, p) => ElevatedBundleRemover.Remove(dir, s, root, p));
         var probeFile = observeManifest ?? PathProbe.ObserveFile;
 
+        // Snapshot pre-existing pending bundle paths before this execution starts so UAC rollback
+        // only removes entries newly created by this run — never a pre-existing pending record.
+        var preExistingKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var existing in PendingUninstallStore.Load(pendingFilePath))
+        {
+            if (existing != null &&
+                string.Equals(existing.Slug, slug, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(existing.BundlePath))
+            {
+                preExistingKeys.Add(NormalizeBundleKey(existing.BundlePath));
+            }
+        }
+
         UninstallResult local = runLocal(slug, roots, pendingFilePath);
         if (local.Outcome == UninstallOutcome.Removed)
         {
-            return new OneClickUninstallResult(OneClickUninstallOutcome.Removed, local.Message);
+            return new OneClickUninstallResult(
+                OneClickUninstallOutcome.Removed,
+                local.Message,
+                removedCount: local.RemovedCount);
         }
 
         if (local.Outcome == UninstallOutcome.NotFound)
@@ -2600,31 +2754,63 @@ internal static class OneClickUninstallWorkflow
 
         if (local.Outcome == UninstallOutcome.Failed)
         {
-            return new OneClickUninstallResult(OneClickUninstallOutcome.Failed, local.Message, local.PendingEntries);
+            return new OneClickUninstallResult(
+                OneClickUninstallOutcome.Failed,
+                local.Message,
+                local.PendingEntries,
+                removedCount: local.RemovedCount);
         }
 
-        // Local uninstall recorded one or more pending entries (PermissionDenied or PendingRestart).
-        // Automatically elevate eligible machine bundles so the user never clicks a second button.
-        var evaluations = PendingElevationSelector.Evaluate(local.PendingEntries, machineRoot, helperAvailable);
+        // Reload merged entries from the store so pre-existing ManifestRemoved and Armed* metadata
+        // preserved by PendingUninstallStore.Add are visible to PendingElevationSelector.
+        var effectivePending = MergeWithPersistedEntries(pendingFilePath, slug, local.PendingEntries);
+        var evaluations = PendingElevationSelector.Evaluate(
+            effectivePending,
+            machineRoot,
+            helperAvailable,
+            now,
+            isProcessAlive);
         var actionable = evaluations.Where(e => e.CanElevate).ToList();
         if (actionable.Count == 0)
         {
+            if (evaluations.Count > 0 && evaluations.All(e => e.IsArmed))
+            {
+                return new OneClickUninstallResult(
+                    OneClickUninstallOutcome.Armed,
+                    PendingUninstallMessages.ArmedCleanup,
+                    effectivePending,
+                    completionTask: null,
+                    removedCount: local.RemovedCount);
+            }
+
+            string nonActionableMessage = !helperAvailable &&
+                evaluations.Any(e => string.Equals(e.StatusMessage, PendingUninstallMessages.HelperUnavailable, StringComparison.Ordinal))
+                    ? PendingUninstallMessages.HelperUnavailable
+                    : evaluations.Count == 1
+                        ? evaluations[0].StatusMessage
+                        : local.Message;
             return new OneClickUninstallResult(
                 OneClickUninstallOutcome.PendingRecovery,
-                local.Message,
-                local.PendingEntries);
+                nonActionableMessage,
+                effectivePending,
+                removedCount: local.RemovedCount);
         }
 
         var remaining = new List<PendingUninstallEntry>();
+        int armedCount = 0;
         foreach (var eval in evaluations)
         {
             if (!eval.CanElevate)
             {
                 remaining.Add(eval.Entry);
+                if (eval.IsArmed)
+                {
+                    armedCount++;
+                }
             }
         }
 
-        int armedCount = 0;
+        int elevatedRemovedCount = 0;
         int cancelledUntouchedCount = 0;
         bool persistFailed = false;
         Task? inProgressTask = null;
@@ -2637,6 +2823,7 @@ internal static class OneClickUninstallWorkflow
             switch (elevated.Outcome)
             {
                 case ElevatedRemovalOutcome.Removed:
+                    elevatedRemovedCount++;
                     if (!PendingUninstallStore.Remove(pendingFilePath, entry.Slug, entry.BundlePath))
                     {
                         persistFailed = true;
@@ -2660,20 +2847,24 @@ internal static class OneClickUninstallWorkflow
                     break;
 
                 case ElevatedRemovalOutcome.Cancelled:
-                    if (!entry.ManifestRemoved)
+                {
+                    bool existedBefore = preExistingKeys.Contains(NormalizeBundleKey(entry.BundlePath));
+                    if (!existedBefore && !entry.ManifestRemoved)
                     {
-                        // Nothing on disk was changed for this bundle: roll back the just-added
-                        // pending entry so declining UAC truly leaves nothing changed.
+                        // Newly added in this execution and untouched on disk: roll back only what
+                        // this run created.
                         PendingUninstallStore.Remove(pendingFilePath, entry.Slug, entry.BundlePath);
                         cancelledUntouchedCount++;
                     }
                     else
                     {
+                        // Pre-existing pending entry or already disabled on disk: never discard.
                         remaining.Add(entry);
                         lastRecoveryMessage = PendingUninstallMessages.Describe(entry.Reason, entry.ManifestRemoved, helperAvailable);
                     }
 
                     break;
+                }
 
                 case ElevatedRemovalOutcome.Disabled:
                     entry.Reason = ReasonForBlock(elevated.BlockReason);
@@ -2746,6 +2937,8 @@ internal static class OneClickUninstallWorkflow
             }
         }
 
+        int totalRemovedCount = local.RemovedCount + elevatedRemovedCount;
+
         if (inProgressTask != null)
         {
             return new OneClickUninstallResult(
@@ -2753,14 +2946,32 @@ internal static class OneClickUninstallWorkflow
                 PendingUninstallMessages.InProgress,
                 remaining,
                 completionTask: inProgressTask,
-                persistFailed: persistFailed);
+                persistFailed: persistFailed,
+                removedCount: totalRemovedCount);
         }
 
-        if (remaining.Count == 0 && cancelledUntouchedCount > 0 && local.RemovedCount == 0)
+        if (remaining.Count == 0 && cancelledUntouchedCount > 0)
         {
+            if (totalRemovedCount == 0)
+            {
+                return new OneClickUninstallResult(
+                    OneClickUninstallOutcome.Cancelled,
+                    "A desinstalação foi cancelada. Nenhuma alteração foi feita.",
+                    removedCount: 0);
+            }
+
+            // Partial removal: at least one copy was deleted (locally or elevated) while UAC was
+            // cancelled on another copy that remains installed on disk. Never claim full removal or
+            // "no changes were made".
+            string partialMsg = persistFailed
+                ? PendingUninstallMessages.PartialRemovalCancelled + " " + PendingUninstallMessages.PersistFailed
+                : PendingUninstallMessages.PartialRemovalCancelled;
             return new OneClickUninstallResult(
-                OneClickUninstallOutcome.Cancelled,
-                "A desinstalação foi cancelada. Nenhuma alteração foi feita.");
+                OneClickUninstallOutcome.PendingRecovery,
+                partialMsg,
+                remaining,
+                persistFailed: persistFailed,
+                removedCount: totalRemovedCount);
         }
 
         if (remaining.Count == 0)
@@ -2768,10 +2979,14 @@ internal static class OneClickUninstallWorkflow
             string msg = persistFailed
                 ? "Plugin desinstalado com sucesso. " + PendingUninstallMessages.PersistFailed
                 : "Plugin desinstalado com sucesso.";
-            return new OneClickUninstallResult(OneClickUninstallOutcome.Removed, msg, persistFailed: persistFailed);
+            return new OneClickUninstallResult(
+                OneClickUninstallOutcome.Removed,
+                msg,
+                persistFailed: persistFailed,
+                removedCount: totalRemovedCount);
         }
 
-        if (armedCount > 0 && armedCount == remaining.Count)
+        if (armedCount > 0 && armedCount == remaining.Count && cancelledUntouchedCount == 0)
         {
             string msg = persistFailed
                 ? PendingUninstallMessages.ArmedCleanup + " " + PendingUninstallMessages.PersistFailed
@@ -2781,10 +2996,14 @@ internal static class OneClickUninstallWorkflow
                 msg,
                 remaining,
                 completionTask: null,
-                persistFailed: persistFailed);
+                persistFailed: persistFailed,
+                removedCount: totalRemovedCount);
         }
 
-        string recoveryMsg = lastRecoveryMessage ?? PendingUninstallMessages.Describe(remaining, helperAvailable);
+        string recoveryMsg = lastRecoveryMessage ??
+            (totalRemovedCount > 0
+                ? PendingUninstallMessages.CopyRemovedStillPending
+                : PendingUninstallMessages.Describe(remaining, helperAvailable));
         if (persistFailed)
         {
             recoveryMsg += " " + PendingUninstallMessages.PersistFailed;
@@ -2794,6 +3013,55 @@ internal static class OneClickUninstallWorkflow
             OneClickUninstallOutcome.PendingRecovery,
             recoveryMsg,
             remaining,
-            persistFailed: persistFailed);
+            persistFailed: persistFailed,
+            removedCount: totalRemovedCount);
+    }
+
+    private static IReadOnlyList<PendingUninstallEntry> MergeWithPersistedEntries(
+        string pendingFilePath,
+        string slug,
+        IReadOnlyList<PendingUninstallEntry> localEntries)
+    {
+        var persistedByPath = new Dictionary<string, PendingUninstallEntry>(StringComparer.OrdinalIgnoreCase);
+        foreach (var persisted in PendingUninstallStore.Load(pendingFilePath))
+        {
+            if (persisted != null &&
+                string.Equals(persisted.Slug, slug, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(persisted.BundlePath))
+            {
+                persistedByPath[NormalizeBundleKey(persisted.BundlePath)] = persisted;
+            }
+        }
+
+        var merged = new List<PendingUninstallEntry>(localEntries.Count);
+        foreach (var entry in localEntries)
+        {
+            if (entry == null)
+            {
+                continue;
+            }
+
+            string key = NormalizeBundleKey(entry.BundlePath);
+            merged.Add(persistedByPath.TryGetValue(key, out var persisted) ? persisted : entry);
+        }
+
+        return merged;
+    }
+
+    private static string NormalizeBundleKey(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        try
+        {
+            return PathProbe.NormalizeDirectory(path!);
+        }
+        catch
+        {
+            return path!.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, '\\', '/');
+        }
     }
 }
