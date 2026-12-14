@@ -260,6 +260,31 @@ public class UiStateTests
     }
 
     [Fact]
+    public void PluginsSummary_ArmedUninstallRow_CountsAsDesinstalandoNotPending()
+    {
+        var armedRow = InstalledOnly("cotafachada");
+        armedRow.PendingUninstall = new PendingUninstallEntry
+        {
+            Slug = "cotafachada",
+            BundlePath = @"C:\ProgramData\Autodesk\ApplicationPlugins\CotaFachada.bundle",
+            ManifestRemoved = true,
+        };
+        var pendingRow = InstalledOnly("outro-plugin");
+        pendingRow.PendingUninstall = new PendingUninstallEntry
+        {
+            Slug = "outro-plugin",
+            BundlePath = @"C:\ProgramData\Autodesk\ApplicationPlugins\Outro.bundle",
+        };
+
+        Assert.Equal(
+            "1 desinstalando",
+            UiState.PluginsSummary(new[] { armedRow }, Now, armedUninstallSlugs: new[] { "cotafachada" }));
+        Assert.Equal(
+            "1 desinstalando · 1 desinstalação pendente",
+            UiState.PluginsSummary(new[] { armedRow, pendingRow }, Now, armedUninstallSlugs: new[] { "cotafachada" }));
+    }
+
+    [Fact]
     public void RowStatus_PendingUninstall_WinsOverLicenseAndSessionState()
     {
         var row = InstalledOnly("cotafachada");

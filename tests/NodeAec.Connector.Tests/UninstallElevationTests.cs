@@ -559,26 +559,169 @@ public class UninstallElevationTests : IDisposable
     // ---------- Resident helper script, handshake, and armed state ----------
 
     [Fact]
-    public void BuildScript_WithResidentParameters_EncodesPathsAndIncludesResidentLoop()
+    public void BuildScript_WithResidentParameters_UsesFixedProgramDataSignalAndNoPendingPath()
     {
         string bundle = Path.Combine(_machineRoot, "Sample.bundle");
-        string signal = Path.Combine(_root, ".uninstall-arm-test.tmp");
-        string script = ElevatedBundleRemover.BuildScript(bundle, SampleSlug, _pendingFile, signal, residentTimeoutSeconds: 3600);
+        string signalId = "0123456789abcdef0123456789abcdef";
+        string script = ElevatedBundleRemover.BuildScript(bundle, SampleSlug, signalId, residentTimeoutSeconds: 3600);
 
         Assert.DoesNotContain("@@DATA@@", script);
         Assert.DoesNotContain("@@SLUG@@", script);
-        Assert.DoesNotContain("@@PENDING@@", script);
-        Assert.DoesNotContain("@@SIGNAL@@", script);
+        Assert.DoesNotContain("@@SIGNAL_ID@@", script);
         Assert.DoesNotContain("@@RESIDENT_TIMEOUT@@", script);
-        Assert.DoesNotContain(_pendingFile, script);
-        Assert.DoesNotContain(signal, script);
-        Assert.Contains(Convert.ToBase64String(Encoding.UTF8.GetBytes(_pendingFile)), script);
-        Assert.Contains(Convert.ToBase64String(Encoding.UTF8.GetBytes(signal)), script);
+        Assert.DoesNotContain("@@PENDING@@", script);
+        Assert.DoesNotContain("Clear-PendingEntry", script);
+        Assert.Contains(signalId, script);
         Assert.Contains("[int]3600", script);
         Assert.Contains("GetProcessesByName('Revit')", script);
         Assert.Contains("Write-ArmedSignal", script);
-        Assert.Contains("Clear-PendingEntry", script);
+        Assert.Contains("Test-PostManifestLockWin32", script);
+        Assert.Contains("$code -eq 5", script);
+        Assert.Contains("[BitConverter]::ToUInt32($info, 40)", script);
         Assert.Contains("exit 16", script);
+
+        // Arbitrary user path passed as signalId must be rejected and dropped to empty string.
+        string injectedPath = @"C:\Windows\System32\evil.txt";
+        string sanitizedScript = ElevatedBundleRemover.BuildScript(bundle, SampleSlug, injectedPath, residentTimeoutSeconds: 3600);
+        Assert.DoesNotContain(injectedPath, sanitizedScript);
+        Assert.Contains("$signalId = ''", sanitizedScript);
+    }
+
+    [Fact]
+    public void TryValidateSignalTarget_RejectsArbitraryPathsHardlinksPreExistingFilesAndSymlinkAncestors()
+    {
+        string fakeProgramData = Path.Combine(_root, "FakeProgramData");
+        Directory.CreateDirectory(fakeProgramData);
+        string validId = "abcdef0123456789abcdef0123456789";
+
+        Assert.True(ElevatedBundleRemover.TryValidateSignalTarget(fakeProgramData, validId, out string? resolved));
+        Assert.NotNull(resolved);
+        Assert.EndsWith(validId + ".armed", resolved!, StringComparison.Ordinal);
+
+        // Invalid tokens / traversal / arbitrary paths
+        Assert.False(ElevatedBundleRemover.TryValidateSignalTarget(fakeProgramData, "../../etc/passwd", out _));
+        Assert.False(ElevatedBundleRemover.TryValidateSignalTarget(fakeProgramData, "ABCDEF0123456789ABCDEF0123456789", out _));
+        Assert.False(ElevatedBundleRemover.TryValidateSignalTarget(fakeProgramData, "short", out _));
+        Assert.False(ElevatedBundleRemover.TryValidateSignalTarget(fakeProgramData, Path.Combine(_root, "signal.tmp"), out _));
+
+        // Hardlink rejected (nNumberOfLinks > 1)
+        Assert.False(ElevatedBundleRemover.TryValidateSignalTarget(fakeProgramData, validId, out _, rejectExisting: false, observedLinkCount: 2));
+
+        // Pre-existing file rejected when rejectExisting == true (mirrors CREATE_NEW)
+        string signalDir = Path.Combine(fakeProgramData, "NodeAec", "uninstall-signals");
+        Directory.CreateDirectory(signalDir);
+        File.WriteAllText(resolved!, "preexisting");
+        Assert.False(ElevatedBundleRemover.TryValidateSignalTarget(fakeProgramData, validId, out _, rejectExisting: true));
+
+        // Symlinked/junction ancestor rejected
+        string linkRoot = Path.Combine(_root, "LinkProgramData");
+        Directory.CreateDirectory(linkRoot);
+        string decoyTarget = Path.Combine(_root, "DecoyTarget");
+        Directory.CreateDirectory(decoyTarget);
+        Directory.CreateSymbolicLink(Path.Combine(linkRoot, "NodeAec"), decoyTarget);
+        Assert.False(ElevatedBundleRemover.TryValidateSignalTarget(linkRoot, validId, out _));
+    }
+
+    [Fact]
+    public void ShouldArmResidentForError_TreatsWin32FiveAndLocksAsArmableOnlyAfterManifestWithRevitRunning()
+    {
+        // Mapped DLL in Revit -> STATUS_CANNOT_DELETE -> Win32 5, plus 32/33/145/1314
+        Assert.True(ElevatedBundleRemover.ShouldArmResidentForError(5, manifestRemoved: true, revitRunning: true));
+        Assert.True(ElevatedBundleRemover.ShouldArmResidentForError(32, manifestRemoved: true, revitRunning: true));
+        Assert.True(ElevatedBundleRemover.ShouldArmResidentForError(33, manifestRemoved: true, revitRunning: true));
+        Assert.True(ElevatedBundleRemover.ShouldArmResidentForError(145, manifestRemoved: true, revitRunning: true));
+        Assert.True(ElevatedBundleRemover.ShouldArmResidentForError(1314, manifestRemoved: true, revitRunning: true));
+
+        // Before manifest removal or when Revit is not running: never arm (preserve real ACL refusal)
+        Assert.False(ElevatedBundleRemover.ShouldArmResidentForError(5, manifestRemoved: false, revitRunning: true));
+        Assert.False(ElevatedBundleRemover.ShouldArmResidentForError(5, manifestRemoved: true, revitRunning: false));
+        Assert.False(ElevatedBundleRemover.ShouldArmResidentForError(32, manifestRemoved: true, revitRunning: false));
+        Assert.False(ElevatedBundleRemover.ShouldArmResidentForError(2, manifestRemoved: true, revitRunning: true));
+
+        // Short retry after Revit exits covers transient DLL unmapping (5, 32, 33, 145)
+        Assert.True(ElevatedBundleRemover.ShouldRetryAfterRevitExit(5));
+        Assert.True(ElevatedBundleRemover.ShouldRetryAfterRevitExit(32));
+        Assert.True(ElevatedBundleRemover.ShouldRetryAfterRevitExit(33));
+        Assert.True(ElevatedBundleRemover.ShouldRetryAfterRevitExit(145));
+        Assert.False(ElevatedBundleRemover.ShouldRetryAfterRevitExit(2));
+    }
+
+    [Fact]
+    public void RemoveForTests_HelperTimedOutAfterManifestRemoved_ReturnsArmedWithNullCompletionTask()
+    {
+        string bundle = CreateBundle();
+        var tcs = new System.Threading.Tasks.TaskCompletionSource<bool>();
+
+        var result = ElevatedBundleRemover.RemoveForTests(
+            bundle,
+            SampleSlug,
+            _machineRoot,
+            "/test/powershell.exe",
+            _ => throw new ElevatedBundleRemover.HelperStillRunningException("timeout", tcs.Task, null, helperPid: 7331),
+            _ => PathState.Present,
+            _ => PathState.Missing);
+
+        Assert.Equal(ElevatedRemovalOutcome.Armed, result.Outcome);
+        Assert.Equal(ElevatedRemovalBlockReason.Locked, result.BlockReason);
+        Assert.Null(result.CompletionTask);
+        Assert.Equal(7331, result.ArmedHelperPid);
+        Assert.NotNull(result.ArmedAtUtc);
+        Assert.NotNull(result.ArmedExpiresAtUtc);
+    }
+
+    [Fact]
+    public void RemoveForTests_HelperTimedOutAfterFolderRemoved_ReturnsRemoved()
+    {
+        string bundle = CreateBundle();
+        var tcs = new System.Threading.Tasks.TaskCompletionSource<bool>();
+
+        var result = ElevatedBundleRemover.RemoveForTests(
+            bundle,
+            SampleSlug,
+            _machineRoot,
+            "/test/powershell.exe",
+            _ => throw new ElevatedBundleRemover.HelperStillRunningException("timeout", tcs.Task, null, helperPid: 7331),
+            _ => PathState.Missing,
+            _ => PathState.Missing);
+
+        Assert.Equal(ElevatedRemovalOutcome.Removed, result.Outcome);
+        Assert.Null(result.CompletionTask);
+    }
+
+    [Fact]
+    public void EvaluateProcessLiveness_HandlesRunningExitedRecycledAndAccessDenied()
+    {
+        DateTimeOffset armedAt = new(2026, 12, 14, 18, 0, 0, TimeSpan.Zero);
+
+        // Matching powershell process started near armedAt -> alive
+        Assert.True(PendingElevationSelector.EvaluateProcessLiveness(
+            PendingElevationSelector.ProcessInspectionResult.Running("powershell", armedAt.AddSeconds(15)),
+            armedAt));
+
+        // Missing or exited -> dead
+        Assert.False(PendingElevationSelector.EvaluateProcessLiveness(
+            PendingElevationSelector.ProcessInspectionResult.NotFound(),
+            armedAt));
+
+        // Recycled PID belonging to a different executable -> dead
+        Assert.False(PendingElevationSelector.EvaluateProcessLiveness(
+            PendingElevationSelector.ProcessInspectionResult.Running("notepad", armedAt.AddSeconds(10)),
+            armedAt));
+
+        // Recycled PID belonging to an unrelated powershell started hours away -> dead
+        Assert.False(PendingElevationSelector.EvaluateProcessLiveness(
+            PendingElevationSelector.ProcessInspectionResult.Running("powershell", armedAt.AddHours(2)),
+            armedAt));
+
+        // Elevated / different-admin process denying query -> degrades safely to alive (bounded by ArmedExpiresAtUtc)
+        Assert.True(PendingElevationSelector.EvaluateProcessLiveness(
+            PendingElevationSelector.ProcessInspectionResult.FromAccessDenied(),
+            armedAt));
+
+        // PowerShell process where only StartTime is access-denied -> degrades safely to alive
+        Assert.True(PendingElevationSelector.EvaluateProcessLiveness(
+            PendingElevationSelector.ProcessInspectionResult.Running("powershell", startTimeUtc: null, startTimeAccessDenied: true),
+            armedAt));
     }
 
     [Fact]
@@ -933,6 +1076,260 @@ public class UninstallElevationTests : IDisposable
 
         Assert.Equal(OneClickUninstallOutcome.InProgress, result.Outcome);
         Assert.Same(tcs.Task, result.CompletionTask);
+    }
+
+    [Fact]
+    public void OneClickUninstall_TwoMachineCopies_OneRemovedSecondCancelled_ReportsPartialNotCancelled()
+    {
+        string bundleA = CreateBundle("SampleA.bundle");
+        string bundleB = CreateBundle("SampleB.bundle");
+        int call = 0;
+
+        var result = OneClickUninstallWorkflow.Execute(
+            SampleSlug,
+            new[] { _machineRoot },
+            _machineRoot,
+            _pendingFile,
+            helperAvailable: true,
+            uninstallLocal: (slug, roots, pendingPath) =>
+            {
+                var entryA = Pending(bundleA, slug);
+                entryA.Reason = PendingUninstallReasons.Permission;
+                var entryB = Pending(bundleB, slug);
+                entryB.Reason = PendingUninstallReasons.Permission;
+                PendingUninstallStore.Add(pendingPath, new[] { entryA, entryB });
+                return new UninstallResult(
+                    UninstallOutcome.PermissionDenied,
+                    0,
+                    2,
+                    PendingUninstallMessages.Permission,
+                    new[] { entryA, entryB });
+            },
+            removeElevated: (dir, _, _, _) =>
+            {
+                call++;
+                return call == 1
+                    ? new ElevatedRemovalResult(ElevatedRemovalOutcome.Removed, ElevatedRemovalBlockReason.None)
+                    : new ElevatedRemovalResult(ElevatedRemovalOutcome.Cancelled, ElevatedRemovalBlockReason.None);
+            });
+
+        Assert.Equal(OneClickUninstallOutcome.PendingRecovery, result.Outcome);
+        Assert.Equal(1, result.RemovedCount);
+        Assert.Equal(PendingUninstallMessages.PartialRemovalCancelled, result.Message);
+        Assert.DoesNotContain("Nenhuma alteração foi feita", result.Message);
+        Assert.Empty(PendingUninstallStore.Load(_pendingFile));
+    }
+
+    [Fact]
+    public void OneClickUninstall_PerUserRemovedAndMachineCancelled_ReportsPartialNotRemoved()
+    {
+        string machineBundle = CreateBundle("SampleMachine.bundle");
+
+        var result = OneClickUninstallWorkflow.Execute(
+            SampleSlug,
+            new[] { _machineRoot },
+            _machineRoot,
+            _pendingFile,
+            helperAvailable: true,
+            uninstallLocal: (slug, roots, pendingPath) =>
+            {
+                var entry = Pending(machineBundle, slug);
+                entry.Reason = PendingUninstallReasons.Permission;
+                PendingUninstallStore.Add(pendingPath, new[] { entry });
+                return new UninstallResult(
+                    UninstallOutcome.PermissionDenied,
+                    removedCount: 1,
+                    pendingCount: 1,
+                    PendingUninstallMessages.Permission,
+                    new[] { entry });
+            },
+            removeElevated: (_, _, _, _) =>
+                new ElevatedRemovalResult(ElevatedRemovalOutcome.Cancelled, ElevatedRemovalBlockReason.None));
+
+        Assert.Equal(OneClickUninstallOutcome.PendingRecovery, result.Outcome);
+        Assert.Equal(1, result.RemovedCount);
+        Assert.Equal(PendingUninstallMessages.PartialRemovalCancelled, result.Message);
+        Assert.Empty(PendingUninstallStore.Load(_pendingFile));
+    }
+
+    [Fact]
+    public void OneClickUninstall_PreExistingPendingEntry_UacCancelledDoesNotDeleteIt()
+    {
+        string bundle = CreateBundle();
+        var preExisting = Pending(bundle, SampleSlug);
+        preExisting.Reason = PendingUninstallReasons.Permission;
+        preExisting.ManifestRemoved = true;
+        preExisting.Attempts = 2;
+        Assert.True(PendingUninstallStore.Save(_pendingFile, new[] { preExisting }));
+
+        var result = OneClickUninstallWorkflow.Execute(
+            SampleSlug,
+            new[] { _machineRoot },
+            _machineRoot,
+            _pendingFile,
+            helperAvailable: true,
+            uninstallLocal: (slug, roots, pendingPath) =>
+            {
+                // Local uninstall returns a fresh unmerged entry with ManifestRemoved = false.
+                var fresh = Pending(bundle, slug);
+                fresh.Reason = PendingUninstallReasons.Permission;
+                fresh.ManifestRemoved = false;
+                PendingUninstallStore.Add(pendingPath, new[] { fresh });
+                return new UninstallResult(
+                    UninstallOutcome.PermissionDenied,
+                    0,
+                    1,
+                    PendingUninstallMessages.Permission,
+                    new[] { fresh });
+            },
+            removeElevated: (_, _, _, _) =>
+                new ElevatedRemovalResult(ElevatedRemovalOutcome.Cancelled, ElevatedRemovalBlockReason.None));
+
+        Assert.Equal(OneClickUninstallOutcome.PendingRecovery, result.Outcome);
+        var kept = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.True(kept.ManifestRemoved);
+        Assert.Equal(2, kept.Attempts);
+    }
+
+    [Fact]
+    public void OneClickUninstall_PreExistingArmedHelperAlive_DoesNotTriggerSecondUac()
+    {
+        string bundle = CreateBundle();
+        DateTimeOffset now = new(2026, 12, 14, 18, 0, 0, TimeSpan.Zero);
+        var preExisting = Pending(bundle, SampleSlug);
+        preExisting.Reason = PendingUninstallReasons.Locked;
+        preExisting.ManifestRemoved = true;
+        preExisting.ArmedHelperPid = 8888;
+        preExisting.ArmedAtUtc = now.AddMinutes(-2);
+        preExisting.ArmedExpiresAtUtc = now.AddHours(23);
+        Assert.True(PendingUninstallStore.Save(_pendingFile, new[] { preExisting }));
+
+        int elevatedCalls = 0;
+        var result = OneClickUninstallWorkflow.Execute(
+            SampleSlug,
+            new[] { _machineRoot },
+            _machineRoot,
+            _pendingFile,
+            helperAvailable: true,
+            uninstallLocal: (slug, roots, pendingPath) =>
+            {
+                // Fresh unmerged entry without armed fields (simulating another session).
+                var fresh = Pending(bundle, slug);
+                fresh.Reason = PendingUninstallReasons.Permission;
+                PendingUninstallStore.Add(pendingPath, new[] { fresh });
+                return new UninstallResult(
+                    UninstallOutcome.PermissionDenied,
+                    0,
+                    1,
+                    PendingUninstallMessages.Permission,
+                    new[] { fresh });
+            },
+            removeElevated: (_, _, _, _) =>
+            {
+                elevatedCalls++;
+                return new ElevatedRemovalResult(ElevatedRemovalOutcome.Removed, ElevatedRemovalBlockReason.None);
+            },
+            now: now,
+            isProcessAlive: (pid, _) => pid == 8888);
+
+        Assert.Equal(0, elevatedCalls);
+        Assert.Equal(OneClickUninstallOutcome.Armed, result.Outcome);
+        Assert.Equal(PendingUninstallMessages.ArmedCleanup, result.Message);
+    }
+
+    [Fact]
+    public void OneClickUninstall_HelperUnavailable_ReturnsHelperUnavailableMessage()
+    {
+        string bundle = CreateBundle();
+        int elevatedCalls = 0;
+
+        var result = OneClickUninstallWorkflow.Execute(
+            SampleSlug,
+            new[] { _machineRoot },
+            _machineRoot,
+            _pendingFile,
+            helperAvailable: false,
+            uninstallLocal: (slug, roots, pendingPath) =>
+            {
+                var entry = Pending(bundle, slug);
+                entry.Reason = PendingUninstallReasons.Permission;
+                PendingUninstallStore.Add(pendingPath, new[] { entry });
+                return new UninstallResult(
+                    UninstallOutcome.PermissionDenied,
+                    0,
+                    1,
+                    PendingUninstallMessages.Permission,
+                    new[] { entry });
+            },
+            removeElevated: (_, _, _, _) =>
+            {
+                elevatedCalls++;
+                return new ElevatedRemovalResult(ElevatedRemovalOutcome.Removed, ElevatedRemovalBlockReason.None);
+            });
+
+        Assert.Equal(0, elevatedCalls);
+        Assert.Equal(OneClickUninstallOutcome.PendingRecovery, result.Outcome);
+        Assert.Equal(PendingUninstallMessages.HelperUnavailable, result.Message);
+    }
+
+    [Fact]
+    public void PendingUninstallStore_Add_PreservesAndUpdatesArmedMetadata()
+    {
+        string bundle = CreateBundle();
+        DateTimeOffset armedAt = new(2026, 12, 14, 18, 0, 0, TimeSpan.Zero);
+        var armed = Pending(bundle, SampleSlug);
+        armed.ManifestRemoved = true;
+        armed.ArmedHelperPid = 5151;
+        armed.ArmedAtUtc = armedAt;
+        armed.ArmedExpiresAtUtc = armedAt.AddHours(24);
+        Assert.True(PendingUninstallStore.Add(_pendingFile, new[] { armed }));
+
+        // Adding a fresh unmerged entry preserves existing armed metadata.
+        var unmerged = Pending(bundle, SampleSlug);
+        unmerged.Reason = PendingUninstallReasons.Permission;
+        Assert.True(PendingUninstallStore.Add(_pendingFile, new[] { unmerged }));
+
+        var kept = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.Equal(5151, kept.ArmedHelperPid);
+        Assert.Equal(armedAt, kept.ArmedAtUtc);
+        Assert.True(kept.ManifestRemoved);
+
+        // Adding an entry with a new ArmedHelperPid updates the armed metadata.
+        var reArmed = Pending(bundle, SampleSlug);
+        reArmed.ArmedHelperPid = 6262;
+        reArmed.ArmedAtUtc = armedAt.AddMinutes(10);
+        reArmed.ArmedExpiresAtUtc = armedAt.AddHours(24).AddMinutes(10);
+        Assert.True(PendingUninstallStore.Add(_pendingFile, new[] { reArmed }));
+
+        var updated = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.Equal(6262, updated.ArmedHelperPid);
+    }
+
+    [Fact]
+    public void ReplayPending_ClearsExpiredArmedMetadataWithoutDroppingEntry()
+    {
+        string bundle = CreateBundle();
+        DateTimeOffset expiredAt = DateTimeOffset.UtcNow.AddHours(-2);
+        var entry = Pending(bundle, SampleSlug);
+        entry.ManifestRemoved = true;
+        entry.Reason = PendingUninstallReasons.Locked;
+        entry.ArmedHelperPid = 999999;
+        entry.ArmedAtUtc = expiredAt.AddHours(-24);
+        entry.ArmedExpiresAtUtc = expiredAt;
+        Assert.True(PendingUninstallStore.Save(_pendingFile, new[] { entry }));
+
+        var (_, remaining, _) = PluginUninstaller.ReplayPending(
+            new[] { _machineRoot },
+            _pendingFile,
+            deleteDirectory: _ => throw new IOException("locked"),
+            deleteFile: _ => throw new IOException("locked"));
+
+        Assert.Equal(1, remaining);
+        var persisted = Assert.Single(PendingUninstallStore.Load(_pendingFile));
+        Assert.Null(persisted.ArmedHelperPid);
+        Assert.Null(persisted.ArmedAtUtc);
+        Assert.Null(persisted.ArmedExpiresAtUtc);
+        Assert.True(persisted.ManifestRemoved);
     }
 
     [Fact]
