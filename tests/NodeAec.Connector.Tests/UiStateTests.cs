@@ -276,6 +276,24 @@ public class UiStateTests
     }
 
     [Fact]
+    public void RowStatus_ArmedCleanupActive_ShowsUninstallingLabel()
+    {
+        var row = InstalledOnly("cotafachada");
+        row.PendingUninstall = new PendingUninstallEntry
+        {
+            Slug = "cotafachada",
+            BundlePath = @"C:\ProgramData\Autodesk\ApplicationPlugins\CotaFachada.bundle",
+            ManifestRemoved = true,
+            ArmedHelperPid = 1234,
+        };
+
+        var (text, tone) = UiState.RowStatus(row, Now, armedCleanupActive: true);
+
+        Assert.Equal(UiState.UninstallingRowText, text);
+        Assert.Equal(PluginTone.PendingUninstall, tone);
+    }
+
+    [Fact]
     public void PluginsAttentionFirst_PendingUninstall_ComesBeforeBlockedRows()
     {
         var pending = InstalledOnly("pendente");
