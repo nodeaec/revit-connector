@@ -260,6 +260,12 @@ Revit versions you chose last time; a first install uses every Revit version on 
 (run the installer again later to change that). The progress and any error show on the
 plugin's second line. One install runs at a time.
 
+**Uninstalling plugins:** installed partner plugins offer **Desinstalar**. Clicking it shows a single confirmation dialog explaining that Windows will request administrator permission, the plugin stops loading immediately, and if Revit is open you only need to save and close Revit to finish automatically. Declining the Windows UAC prompt changes nothing. Uninstalling never cancels your account license or frees a seat.
+
+- **Revit closed / unlocked folder:** the plugin folder is removed immediately and the row returns to *"Não instalado neste computador"*.
+- **Revit open (DLL in use):** the Connector removes `PackageContents.xml` immediately so the plugin will not load again, and the same elevated helper stays running silently in the background (for up to 24 hours) waiting for every Revit window to close. The row shows the amber label *"Desinstalando"* with *"Desinstalando — feche o Revit para concluir. O plugin não será mais carregado."* — no second click or second UAC prompt is required. As soon as you close Revit, the helper deletes the folder and clears `pending-uninstalls.json` automatically.
+- **Recovery (*"Concluir desinstalação"*):** if the background helper did not survive (for example after a reboot, logoff, or 24-hour timeout) or an entry came from an earlier version, the row shows *"Desinstalação pendente"* with a single **Concluir desinstalação** button that reruns the elevated removal path. When multiple copies of the same plugin exist, each copy is listed individually.
+
 A plugin installed here that is not in the synced account lease appears at the end with the grey label
 *"Sem licença nesta conta"*: it is installed, but it will not run until a license is
 activated (for example, it belonged to another account or its trial ended). If licenses have
@@ -276,6 +282,8 @@ syncing; click **Atualizar licenças** to check.
 | *"Vence em N dias"*, *"Vence amanhã"*, *"Vence hoje"* | amber | Still works; ends within 14 days. Renew it in time. |
 | *"Expirado em DD/MM/AAAA"* | red | Lapsed; the plugin is blocked. |
 | *"Cancelado"*, *"Suspenso"*, *"Revogado"*, *"Inativo"*, *"Não liberado"* | red | Blocked by the platform. Contact support or the vendor. |
+| *"Desinstalando"* | amber | Uninstall confirmed and armed: the plugin will not load again and the folder will be deleted automatically when you close Revit. |
+| *"Desinstalação pendente"* | amber | Removal could not finish automatically (e.g. reboot, logoff, timeout, or legacy entry). Click **Concluir desinstalação** to finish. |
 | *"Licença não sincronizada"* | amber | Installed on this computer, but licenses have not synced in this Revit session yet. Click **Atualizar licenças**. |
 | *"Sem licença nesta conta"* | grey | Installed on this computer, confirmed not on your account after syncing in this session. |
 
@@ -504,9 +512,9 @@ No. It does not touch Revit models — only the Ribbon, licenses, and its own wi
 
 ### 0.5.1 (December 2026)
 
-- **Uninstall that never finished:** when the plugin folder belongs to the machine (`%ProgramData%`) and Revit runs without elevation, the removal never completed and the panel kept asking you to close Revit even with Revit closed. The Connector now tells a missing permission apart from a file in use, and offers **Remover como administrador**, which asks Windows for authorization and finishes the removal.
-- **A pending removal never disappears silently:** if the removal cannot be completed, the row keeps showing the reason and the action, and the pending queue is coordinated between Revit instances.
-- **Several copies of the same plugin:** each installed copy is listed with its own action, and the success message only appears when no copy can still be loaded.
+- **One-click uninstall:** clicking **Desinstalar** asks for confirmation once, requests Windows administrator permission once, disables the plugin immediately (`PackageContents.xml`), and — when Revit is holding a loaded DLL — keeps the same hidden elevated helper resident (up to 24 hours) to delete the folder and clear `pending-uninstalls.json` as soon as you close Revit. No second click and no second UAC prompt are required.
+- **Honest pending states and single recovery button:** while automatic cleanup is armed, the row shows *"Desinstalando — feche o Revit para concluir. O plugin não será mais carregado."* without blocking the Connector window. If the helper did not survive (reboot, logoff, timeout) or an entry came from 0.5.0, the row offers a single **Concluir desinstalação** recovery button; a pending removal never disappears silently, and startup replay never elevates automatically.
+- **Several copies of the same plugin:** each installed copy is listed with its own status and recovery action only when multiple copies exist, and the success message only appears when no copy can still be loaded.
 
 ### 0.5.0 (December 2026)
 
