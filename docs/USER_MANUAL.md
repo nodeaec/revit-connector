@@ -510,7 +510,7 @@ No. It does not touch Revit models — only the Ribbon, licenses, and its own wi
 
 ## 18. Release Notes and Known Limitations
 
-### 0.5.1 (December 2026)
+### 0.5.2 (December 2026)
 
 - **One-click uninstall:** clicking **Desinstalar** asks for confirmation once, requests Windows administrator permission once (per machine copy), disables the plugin immediately (`PackageContents.xml`), and — when Revit is holding a loaded DLL — keeps the same hidden elevated helper resident (up to 24 hours) to delete the bundle folder as soon as you close Revit (the Connector reconciles `pending-uninstalls.json` automatically once the folder is gone). No second click and no second UAC prompt are required for a standard installation.
 - **Honest pending states and single recovery button:** while automatic cleanup is armed, the row shows *"Desinstalando — feche o Revit para concluir. O plugin não será mais carregado."* without blocking the Connector window. If the helper did not survive (reboot, logoff, timeout) or an entry came from 0.5.0, the row offers a single **Concluir desinstalação** recovery button; a pending removal never disappears silently, declining UAC only rolls back newly created untouched entries, and startup replay never elevates automatically.

@@ -1,10 +1,10 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Version>0.5.1</Version>
+    <Version>0.5.2</Version>
     <RootNamespace>NodeAec.Connector</RootNamespace>
     <AssemblyName>NodeAec.Connector</AssemblyName>
     <Description>Node.aec Connector: Central desktop governance add-in and unified Ribbon for Autodesk Revit.</Description>
