@@ -2,6 +2,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
 using NodeAec.Connector.Config;
 using NodeAec.Connector.Diagnostics;
@@ -57,6 +58,9 @@ internal enum ElevatedRemovalBlockReason
     /// <summary>The helper timed out and is still running in the background.</summary>
     InProgress,
 
+    /// <summary>The OS could not start the elevated helper process (for example, Win32 launch failure).</summary>
+    LaunchFailed,
+
     /// <summary>The helper did not report a recognised cause.</summary>
     Unknown,
 }
@@ -71,13 +75,15 @@ internal sealed class ElevatedRemovalResult
     /// <param name="armedHelperPid">Process id of the resident elevated helper when <paramref name="outcome"/> is <see cref="ElevatedRemovalOutcome.Armed"/>.</param>
     /// <param name="armedAtUtc">UTC timestamp when the resident helper armed itself.</param>
     /// <param name="armedExpiresAtUtc">UTC timestamp when the resident helper's lifetime expires.</param>
+    /// <param name="launchErrorCode">Optional Win32 native error code when <paramref name="blockReason"/> is <see cref="ElevatedRemovalBlockReason.LaunchFailed"/>.</param>
     public ElevatedRemovalResult(
         ElevatedRemovalOutcome outcome,
         ElevatedRemovalBlockReason blockReason,
         System.Threading.Tasks.Task? completionTask = null,
         int? armedHelperPid = null,
         DateTimeOffset? armedAtUtc = null,
-        DateTimeOffset? armedExpiresAtUtc = null)
+        DateTimeOffset? armedExpiresAtUtc = null,
+        int? launchErrorCode = null)
     {
         Outcome = outcome;
         BlockReason = blockReason;
@@ -85,6 +91,7 @@ internal sealed class ElevatedRemovalResult
         ArmedHelperPid = armedHelperPid;
         ArmedAtUtc = armedAtUtc;
         ArmedExpiresAtUtc = armedExpiresAtUtc;
+        LaunchErrorCode = launchErrorCode;
     }
 
     /// <summary>How the attempt ended.</summary>
@@ -108,6 +115,9 @@ internal sealed class ElevatedRemovalResult
 
     /// <summary>When the resident helper's maximum lifetime expires (UTC).</summary>
     public DateTimeOffset? ArmedExpiresAtUtc { get; }
+
+    /// <summary>Optional Win32 native error code captured when starting the elevated helper failed.</summary>
+    public int? LaunchErrorCode { get; }
 }
 
 /// <summary>
@@ -205,21 +215,53 @@ function Test-RevitRunning {
     try { return ($procs.Length -gt 0) }
     finally { foreach ($p in $procs) { $p.Dispose() } }
 }
+function Open-GuardedDir([string]$path, [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]$list) {
+    $g = Open-Guard $path $true 0x80000000
+    $list.Add($g)
+    $a = Get-HandleAttributes $g
+    if (($a -band 0x400) -ne 0 -or ($a -band 0x10) -eq 0) { return $false }
+    return $true
+}
+function New-SignalDirAcl {
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+    $prop = [Security.AccessControl.PropagationFlags]::None
+    $allow = [Security.AccessControl.AccessControlType]::Allow
+    foreach ($spec in @(
+        @([Security.Principal.WellKnownSidType]::LocalSystemSid, [Security.AccessControl.FileSystemRights]::FullControl),
+        @([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, [Security.AccessControl.FileSystemRights]::FullControl),
+        @([Security.Principal.WellKnownSidType]::BuiltinUsersSid, [Security.AccessControl.FileSystemRights]::ReadAndExecute)
+    )) {
+        $sid = [Security.Principal.SecurityIdentifier]::new($spec[0], $null)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, $spec[1], $inh, $prop, $allow))
+    }
+    $acl
+}
+function Ensure-GuardedDir([string]$path, [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]$list, [Security.AccessControl.DirectorySecurity]$acl) {
+    try {
+        if (-not (Open-GuardedDir $path $list)) { return $false }
+        if ($null -ne $acl) { [IO.Directory]::SetAccessControl($path, $acl) }
+        return $true
+    }
+    catch [ComponentModel.Win32Exception] {
+        $e = $_.Exception.NativeErrorCode
+        if ($e -ne 2 -and $e -ne 3) { return $false }
+    }
+    if ($null -ne $acl) { [void][IO.Directory]::CreateDirectory($path, $acl) } else { [void][IO.Directory]::CreateDirectory($path) }
+    Open-GuardedDir $path $list
+}
 function Write-ArmedSignal([string]$signalId, [string]$programData) {
     if ([string]::IsNullOrWhiteSpace($signalId) -or $signalId -cnotmatch '^[0-9a-f]{32}$') { return $null }
     if ([string]::IsNullOrWhiteSpace($programData)) { return $null }
     $dirGuards = [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]::new()
     $sigHandle = $null
     try {
+        if (-not (Open-GuardedDir $programData $dirGuards)) { return $null }
         $nodeAecDir = [IO.Path]::Combine($programData, 'NodeAec')
+        if (-not (Ensure-GuardedDir $nodeAecDir $dirGuards $null)) { return $null }
         $signalDir = [IO.Path]::Combine($nodeAecDir, 'uninstall-signals')
-        [void][IO.Directory]::CreateDirectory($signalDir)
-        foreach ($ancestor in @($programData, $nodeAecDir, $signalDir)) {
-            $g = Open-Guard $ancestor $true 0x80000000
-            $dirGuards.Add($g)
-            $a = Get-HandleAttributes $g
-            if (($a -band 0x400) -ne 0 -or ($a -band 0x10) -eq 0) { return $null }
-        }
+        if (-not (Ensure-GuardedDir $signalDir $dirGuards (New-SignalDirAcl))) { return $null }
         $sigFile = [IO.Path]::Combine($signalDir, $signalId + '.armed')
         # CREATE_NEW (1) + FILE_FLAG_OPEN_REPARSE_POINT (0x00200000) + GENERIC_WRITE | DELETE (0x40010000), share Read|Delete (5)
         $sigHandle = $native::CreateFileW($sigFile, [uint32]0x40010000, [uint32]5, [IntPtr]::Zero, [uint32]1, [uint32]0x00200000, [IntPtr]::Zero)
@@ -497,6 +539,27 @@ finally {
 
     /// <summary>Win32 <c>ERROR_CANCELLED</c>: the user dismissed the UAC prompt.</summary>
     private const int ErrorCancelled = 1223;
+
+    /// <summary>
+    /// Target ceiling for <see cref="ProcessStartInfo.Arguments"/> length (&gt;2x headroom under
+    /// Windows' 32,767-character process command-line limit).
+    /// </summary>
+    internal const int MaxArgumentsLength = 16000;
+
+    /// <summary>
+    /// Base BMP code point (U+0100, Latin Extended-A) used to pack raw GZip bytes (0..255) into
+    /// printable, quote-free UTF-16 characters inside the <c>-EncodedCommand</c> bootstrap.
+    /// Avoids double-Base64 inflation (2.67x vs 3.56x) while containing zero ASCII or surrogate chars.
+    /// </summary>
+    private const char PackedByteBase = '\u0100';
+
+    private const string BootstrapPayloadPrefix = "$ErrorActionPreference='Stop';$p='";
+    private const string BootstrapPayloadSuffix =
+        "';$b=[byte[]]::new($p.Length);" +
+        "for($i=0;$i-lt$p.Length;$i++){$b[$i]=[byte]([int]$p[$i]-256)};" +
+        "$r=[IO.StreamReader]::new([IO.Compression.GZipStream]::new([IO.MemoryStream]::new($b),[IO.Compression.CompressionMode]::Decompress),[Text.Encoding]::UTF8);" +
+        "try{$s=$r.ReadToEnd()}finally{$r.Dispose()};" +
+        ".([scriptblock]::Create($s))";
 
     /// <summary>
     /// The fixed machine <c>ApplicationPlugins</c> root (<c>%ProgramData%\Autodesk\ApplicationPlugins</c>).
@@ -870,11 +933,13 @@ finally {
         string? armedSignalId = null,
         int residentTimeoutSeconds = ResidentTimeoutSeconds)
     {
+        string script = BuildScript(bundleDir, slug, armedSignalId, residentTimeoutSeconds);
+        string bootstrap = BuildCompressedBootstrap(script);
         var startInfo = new ProcessStartInfo
         {
             FileName = powerShellPath,
             Arguments = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " +
-                        EncodeCommand(BuildScript(bundleDir, slug, armedSignalId, residentTimeoutSeconds)),
+                        EncodeCommand(bootstrap),
             UseShellExecute = true,
             Verb = "runas",
             WindowStyle = ProcessWindowStyle.Hidden,
@@ -890,6 +955,70 @@ finally {
         }
 
         return startInfo;
+    }
+
+    /// <summary>
+    /// Compresses <paramref name="script"/> with GZip (<see cref="CompressionLevel.Optimal"/>) and
+    /// wraps it in a minimal PowerShell 5.1 bootstrap that decompresses in memory and dot-sources the
+    /// exact scriptblock in the top-level scope (preserving all functions, guards, and exit codes).
+    /// </summary>
+    /// <param name="script">Full PowerShell helper script produced by <see cref="BuildScript"/>.</param>
+    /// <returns>Compact bootstrap command ready for <see cref="EncodeCommand"/>.</returns>
+    internal static string BuildCompressedBootstrap(string script)
+    {
+        byte[] utf8 = Encoding.UTF8.GetBytes(script ?? string.Empty);
+        byte[] compressed;
+        using (var output = new MemoryStream())
+        {
+            using (var gzip = new GZipStream(output, CompressionLevel.Optimal, leaveOpen: true))
+            {
+                gzip.Write(utf8, 0, utf8.Length);
+            }
+
+            compressed = output.ToArray();
+        }
+
+        char[] packed = new char[compressed.Length];
+        for (int i = 0; i < compressed.Length; i++)
+        {
+            packed[i] = (char)(PackedByteBase + compressed[i]);
+        }
+
+        return BootstrapPayloadPrefix + new string(packed) + BootstrapPayloadSuffix;
+    }
+
+    /// <summary>
+    /// Inverse of <see cref="BuildCompressedBootstrap"/>: extracts and decompresses the underlying
+    /// PowerShell script from a bootstrap command (used by unit tests to prove lossless transport).
+    /// </summary>
+    /// <param name="bootstrap">UTF-16 decoded command text from <c>-EncodedCommand</c>.</param>
+    /// <returns>The exact decompressed PowerShell script.</returns>
+    internal static string DecodeBootstrapScript(string bootstrap)
+    {
+        if (string.IsNullOrEmpty(bootstrap) ||
+            !bootstrap.StartsWith(BootstrapPayloadPrefix, StringComparison.Ordinal) ||
+            !bootstrap.EndsWith(BootstrapPayloadSuffix, StringComparison.Ordinal))
+        {
+            throw new FormatException("Bootstrap do auxiliar elevado em formato inesperado.");
+        }
+
+        int payloadLength = bootstrap.Length - BootstrapPayloadPrefix.Length - BootstrapPayloadSuffix.Length;
+        byte[] compressed = new byte[payloadLength];
+        for (int i = 0; i < payloadLength; i++)
+        {
+            int value = bootstrap[BootstrapPayloadPrefix.Length + i] - PackedByteBase;
+            if (value < 0 || value > 255)
+            {
+                throw new FormatException("Payload compactado do auxiliar elevado contém caractere inválido.");
+            }
+
+            compressed[i] = (byte)value;
+        }
+
+        using var input = new MemoryStream(compressed);
+        using var gzip = new GZipStream(input, CompressionMode.Decompress);
+        using var reader = new StreamReader(gzip, Encoding.UTF8);
+        return reader.ReadToEnd();
     }
 
     /// <summary>
@@ -1034,10 +1163,26 @@ finally {
         {
             return HandleTimedOutHelper(bundleDir, observeDirectory, observeFile, ex);
         }
+        catch (Win32Exception ex)
+        {
+            string detail = SanitizeLogMessage(ex.Message, bundleDir);
+            ConnectorLog.Write(
+                "WARN",
+                $"Remoção elevada não pôde ser iniciada para {SafeName(bundleDir)}: Win32Exception (NativeErrorCode={ex.NativeErrorCode}): {detail}.");
+            return new ElevatedRemovalResult(
+                ElevatedRemovalOutcome.Failed,
+                ElevatedRemovalBlockReason.LaunchFailed,
+                launchErrorCode: ex.NativeErrorCode);
+        }
         catch (Exception ex)
         {
-            ConnectorLog.Write("WARN", $"Remoção elevada não pôde ser iniciada para {SafeName(bundleDir)}: {ex.GetType().Name}.");
-            return new ElevatedRemovalResult(ElevatedRemovalOutcome.Failed, ElevatedRemovalBlockReason.Unknown);
+            string detail = SanitizeLogMessage(ex.Message, bundleDir);
+            ConnectorLog.Write(
+                "WARN",
+                $"Remoção elevada não pôde ser iniciada para {SafeName(bundleDir)}: {ex.GetType().Name}: {detail}.");
+            return new ElevatedRemovalResult(
+                ElevatedRemovalOutcome.Failed,
+                ElevatedRemovalBlockReason.LaunchFailed);
         }
 
         // The helper's exit code is never trusted as proof: success exists only when BOTH the
@@ -1499,5 +1644,52 @@ finally {
         {
             return "(bundle)";
         }
+    }
+
+    /// <summary>
+    /// Formats an exception message for the local log: single-line, bounded length, and with any
+    /// occurrence of <paramref name="bundleDir"/> redacted to <see cref="SafeName"/>.
+    /// </summary>
+    internal static string SanitizeLogMessage(string? message, string bundleDir)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return "(sem detalhes)";
+        }
+
+        string text = message!.Trim();
+        if (!string.IsNullOrWhiteSpace(bundleDir))
+        {
+            int idx = text.IndexOf(bundleDir, StringComparison.OrdinalIgnoreCase);
+            while (idx >= 0)
+            {
+                string safe = SafeName(bundleDir);
+                text = text.Substring(0, idx) + safe + text.Substring(idx + bundleDir.Length);
+                idx = text.IndexOf(bundleDir, idx + safe.Length, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        var sb = new StringBuilder(Math.Min(text.Length, 200));
+        bool lastSpace = false;
+        for (int i = 0; i < text.Length && sb.Length < 200; i++)
+        {
+            char c = text[i];
+            if (char.IsControl(c) || char.IsWhiteSpace(c))
+            {
+                if (!lastSpace)
+                {
+                    sb.Append(' ');
+                    lastSpace = true;
+                }
+            }
+            else
+            {
+                sb.Append(c);
+                lastSpace = false;
+            }
+        }
+
+        string sanitized = sb.ToString().Trim();
+        return string.IsNullOrEmpty(sanitized) ? "(sem detalhes)" : sanitized;
     }
 }

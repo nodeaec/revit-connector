@@ -6,7 +6,9 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using NodeAec.Connector.Config;
+using NodeAec.Connector.Diagnostics;
 using NodeAec.Connector.Plugins;
+using NodeAec.Connector.Storage;
 using Xunit;
 
 namespace NodeAec.Connector.Tests;
@@ -158,7 +160,15 @@ public class UninstallElevationTests : IDisposable
 
         string encoded = startInfo.Arguments.Substring(
             startInfo.Arguments.IndexOf("-EncodedCommand ", StringComparison.Ordinal) + "-EncodedCommand ".Length).Trim();
-        string script = Encoding.Unicode.GetString(Convert.FromBase64String(encoded));
+        string bootstrap = Encoding.Unicode.GetString(Convert.FromBase64String(encoded));
+
+        Assert.Contains("GZipStream", bootstrap);
+        Assert.Contains(".([scriptblock]::Create($s))", bootstrap);
+        Assert.DoesNotContain(bundle, bootstrap);
+        Assert.DoesNotContain(SampleSlug, bootstrap);
+
+        string script = ElevatedBundleRemover.DecodeBootstrapScript(bootstrap);
+        Assert.Equal(ElevatedBundleRemover.BuildScript(bundle, SampleSlug), script);
 
         Assert.Contains("ApplicationPlugins", script);
         Assert.Contains("PackageContents.xml", script);
@@ -169,6 +179,92 @@ public class UninstallElevationTests : IDisposable
         Assert.DoesNotContain(bundle, script);
         Assert.DoesNotContain("@@DATA@@", script);
         Assert.DoesNotContain("@@SLUG@@", script);
+    }
+
+    [Fact]
+    public void BuildStartInfo_WorstCaseInputs_StaysWellBelowWindowsCommandLineLimit()
+    {
+        // High-entropy worst-case valid inputs: 259-char Windows path (MAX_PATH), 100-char slug,
+        // 32-char lowercase hex signal id, 24h resident timeout.
+        string longFolder = "A1b2C3d4E5f6G7h8I9j0-K1l2M3n4O5p6Q7r8S9t0_U1v2W3x4Y5z6." +
+                            "a9B8c7D6e5F4g3H2i1J0-k9L8m7N6o5P4q3R2s1T0_u9V8w7X6y5Z4." +
+                            "m1N2o3P4q5R6s7T8u9V0-w1X2y3Z4a5B6c7D8e9F0_g1H2i3J4k5L6." +
+                            "p9Q8r7S6t5U4v3W2x1Y0-z9A8b7C6d5E4f3G2.bundle";
+        string worstBundle = @"C:\ProgramData\Autodesk\ApplicationPlugins\" + longFolder;
+        string worstSlug = "a1b2c3d4e-f5g6h7i8j-k9l0m1n2o-p3q4r5s6t-u7v8w9x0y-z1a2b3c4d-e5f6g7h8i-j9k0l1m2n-o3p4q5r6s-t7u8v9w0x1";
+        string signalId = "9f8e7d6c5b4a3210fedcba9876543210";
+
+        Assert.True(worstBundle.Length >= 250, $"Expected near-MAX_PATH bundle, got {worstBundle.Length}.");
+        Assert.Equal(100, worstSlug.Length);
+        Assert.True(ProductSlugs.IsValid(worstSlug));
+
+        ProcessStartInfo startInfo = ElevatedBundleRemover.BuildStartInfo(
+            @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            worstBundle,
+            worstSlug,
+            signalId,
+            ElevatedBundleRemover.ResidentTimeoutSeconds);
+
+        Assert.True(
+            startInfo.Arguments.Length <= ElevatedBundleRemover.MaxArgumentsLength,
+            $"Elevated helper Arguments length ({startInfo.Arguments.Length}) must stay <= {ElevatedBundleRemover.MaxArgumentsLength} (>2x headroom under Windows 32,767 limit).");
+        Assert.DoesNotContain(worstBundle, startInfo.Arguments, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(worstSlug, startInfo.Arguments, StringComparison.OrdinalIgnoreCase);
+
+        string encoded = startInfo.Arguments.Substring(
+            startInfo.Arguments.IndexOf("-EncodedCommand ", StringComparison.Ordinal) + "-EncodedCommand ".Length).Trim();
+        string bootstrap = Encoding.Unicode.GetString(Convert.FromBase64String(encoded));
+        string decompressed = ElevatedBundleRemover.DecodeBootstrapScript(bootstrap);
+        Assert.Equal(
+            ElevatedBundleRemover.BuildScript(worstBundle, worstSlug, signalId, ElevatedBundleRemover.ResidentTimeoutSeconds),
+            decompressed);
+    }
+
+    [Fact]
+    public void BuildScript_WriteArmedSignal_GuardsAncestorsBeforeCreateDirectoryAndSetsRestrictedDacl()
+    {
+        string script = ElevatedBundleRemover.BuildScript(
+            Path.Combine(_machineRoot, "Sample.bundle"),
+            SampleSlug,
+            "0123456789abcdef0123456789abcdef",
+            residentTimeoutSeconds: 3600);
+
+        int ensureFnIdx = script.IndexOf("function Ensure-GuardedDir", StringComparison.Ordinal);
+        int writeFnIdx = script.IndexOf("function Write-ArmedSignal", StringComparison.Ordinal);
+        Assert.True(ensureFnIdx >= 0 && writeFnIdx > ensureFnIdx);
+
+        // Inside Ensure-GuardedDir: Open-GuardedDir must run BEFORE any CreateDirectory call.
+        string ensureBody = script.Substring(ensureFnIdx, writeFnIdx - ensureFnIdx);
+        int openInEnsure = ensureBody.IndexOf("Open-GuardedDir", StringComparison.Ordinal);
+        int createInEnsure = ensureBody.IndexOf("CreateDirectory", StringComparison.Ordinal);
+        Assert.True(openInEnsure >= 0 && createInEnsure > openInEnsure,
+            "Ensure-GuardedDir must open/validate reparse attributes before calling CreateDirectory.");
+
+        // Inside Write-ArmedSignal: %ProgramData% -> NodeAec -> uninstall-signals (with ACL) -> CreateFileW.
+        int endWriteFnIdx = script.IndexOf("function Exit-ForWin32", writeFnIdx, StringComparison.Ordinal);
+        string writeBody = script.Substring(writeFnIdx, endWriteFnIdx - writeFnIdx);
+        int guardProgramData = writeBody.IndexOf("Open-GuardedDir $programData", StringComparison.Ordinal);
+        int guardNodeAec = writeBody.IndexOf("Ensure-GuardedDir $nodeAecDir", StringComparison.Ordinal);
+        int guardSignalDir = writeBody.IndexOf("Ensure-GuardedDir $signalDir $dirGuards (New-SignalDirAcl)", StringComparison.Ordinal);
+        int createFile = writeBody.IndexOf("CreateFileW", StringComparison.Ordinal);
+        Assert.True(guardProgramData >= 0, "Write-ArmedSignal must guard %ProgramData% first.");
+        Assert.True(guardNodeAec > guardProgramData, "NodeAec must be guarded after %ProgramData%.");
+        Assert.True(guardSignalDir > guardNodeAec, "uninstall-signals must be guarded/ACL-hardened after NodeAec.");
+        Assert.True(createFile > guardSignalDir, "Signal file must be created only after all directory guards succeed.");
+        Assert.DoesNotContain("[IO.Directory]::CreateDirectory($signalDir)", writeBody);
+
+        // Explicit DACL: disables inheritance, grants FullControl to SYSTEM & Administrators, ReadAndExecute only to Users.
+        Assert.Contains("SetAccessRuleProtection($true, $false)", script);
+        Assert.Contains("WellKnownSidType]::LocalSystemSid, [Security.AccessControl.FileSystemRights]::FullControl", script);
+        Assert.Contains("WellKnownSidType]::BuiltinAdministratorsSid, [Security.AccessControl.FileSystemRights]::FullControl", script);
+        Assert.Contains("WellKnownSidType]::BuiltinUsersSid, [Security.AccessControl.FileSystemRights]::ReadAndExecute", script);
+        Assert.Contains("SetAccessControl($path, $acl)", script);
+        Assert.Contains("CreateDirectory($path, $acl)", script);
+
+        // CREATE_NEW (1) + FILE_FLAG_OPEN_REPARSE_POINT (0x00200000) + nNumberOfLinks == 1 preserved.
+        Assert.Contains("[uint32]1, [uint32]0x00200000", writeBody);
+        Assert.Contains("[BitConverter]::ToUInt32($info, 40)", writeBody);
+        Assert.Contains("$nLinks -ne 1", writeBody);
     }
 
     [Fact]
@@ -481,6 +577,82 @@ public class UninstallElevationTests : IDisposable
         Assert.True(Directory.Exists(bundle));
     }
 
+    [Fact]
+    public void RemoveForTests_Win32LaunchFailure_LogsNativeErrorCodeAndReturnsLaunchFailed()
+    {
+        string bundle = CreateBundle();
+        string logDir = Path.Combine(_root, "launch-log");
+        Directory.CreateDirectory(logDir);
+        LeaseStorage.SetCustomBasePath(logDir);
+        try
+        {
+            var result = ElevatedBundleRemover.RemoveForTests(
+                bundle,
+                SampleSlug,
+                _machineRoot,
+                "/test/powershell.exe",
+                _ => throw new Win32Exception(206, $"The filename or extension is too long for {bundle}\r\nextra line"),
+                _ => PathState.Present,
+                _ => PathState.Present);
+
+            Assert.Equal(ElevatedRemovalOutcome.Failed, result.Outcome);
+            Assert.Equal(ElevatedRemovalBlockReason.LaunchFailed, result.BlockReason);
+            Assert.Equal(206, result.LaunchErrorCode);
+
+            string logText = File.ReadAllText(ConnectorLog.GetLogFilePath());
+            Assert.Contains("NativeErrorCode=206", logText);
+            Assert.Contains("Sample.bundle", logText);
+            Assert.Contains("The filename or extension is too long", logText);
+            Assert.DoesNotContain(bundle, logText);
+
+            string uiMessage = PendingUninstallMessages.ForElevatedFailure(result);
+            Assert.Contains("206", uiMessage);
+            Assert.Contains("auxiliar de desinstalação", uiMessage, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(":\\", uiMessage);
+            Assert.DoesNotContain("http", uiMessage, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            LeaseStorage.SetCustomBasePath(null);
+        }
+    }
+
+    [Fact]
+    public void OneClickUninstall_HelperLaunchFailure_ReturnsFailedWithActionablePtBrMessage()
+    {
+        string bundle = CreateBundle();
+
+        var result = OneClickUninstallWorkflow.Execute(
+            SampleSlug,
+            new[] { _machineRoot },
+            _machineRoot,
+            _pendingFile,
+            helperAvailable: true,
+            uninstallLocal: (slug, roots, pendingPath) =>
+            {
+                var entry = Pending(bundle, slug);
+                entry.Reason = PendingUninstallReasons.Permission;
+                PendingUninstallStore.Add(pendingPath, new[] { entry });
+                return new UninstallResult(
+                    UninstallOutcome.PermissionDenied,
+                    0,
+                    1,
+                    PendingUninstallMessages.Permission,
+                    new[] { entry });
+            },
+            removeElevated: (_, _, _, _) =>
+                new ElevatedRemovalResult(
+                    ElevatedRemovalOutcome.Failed,
+                    ElevatedRemovalBlockReason.LaunchFailed,
+                    launchErrorCode: 206));
+
+        Assert.Equal(OneClickUninstallOutcome.Failed, result.Outcome);
+        Assert.Contains("206", result.Message);
+        Assert.Contains("auxiliar de desinstalação", result.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.NotEqual(PendingUninstallMessages.UnconfirmedOutcome, result.Message);
+        Assert.Single(PendingUninstallStore.Load(_pendingFile));
+    }
+
     // ---------- Messages and the no-elevation-on-replay guard ----------
 
     [Fact]
@@ -539,6 +711,8 @@ public class UninstallElevationTests : IDisposable
             PendingUninstallMessages.UnknownDisabled,
             PendingUninstallMessages.InProgress,
             PendingUninstallMessages.HelperUnavailable,
+            PendingUninstallMessages.HelperLaunchFailed,
+            PendingUninstallMessages.UnconfirmedOutcome,
             PendingUninstallMessages.Rejected,
             PendingUninstallMessages.RejectedDisabled,
         };

@@ -198,6 +198,36 @@ internal static class PendingUninstallMessages
     internal const string QueueReadFailed =
         "Não foi possível ler a fila de desinstalações pendentes. O arquivo existente foi preservado.";
 
+    /// <summary>The OS could not start the elevated helper process.</summary>
+    internal const string HelperLaunchFailed =
+        "Não foi possível iniciar o auxiliar de desinstalação como administrador. Tente novamente; se o erro persistir, verifique o log do Connector ou remova o plugin manualmente como administrador.";
+
+    /// <summary>The elevated helper finished or failed without a confirmed disk outcome.</summary>
+    internal const string UnconfirmedOutcome =
+        "Não foi possível confirmar o resultado da desinstalação. Verifique o painel e tente novamente.";
+
+    /// <summary>
+    /// Actionable pt-BR error message for an <see cref="ElevatedRemovalOutcome.Failed"/> result,
+    /// distinguishing an OS process-launch failure (with optional Win32 error code) from an
+    /// unconfirmed post-run disk check.
+    /// </summary>
+    /// <param name="result">Failed elevated removal result.</param>
+    /// <returns>Display-ready pt-BR error message without paths or secrets.</returns>
+    internal static string ForElevatedFailure(ElevatedRemovalResult? result)
+    {
+        if (result != null && result.BlockReason == ElevatedRemovalBlockReason.LaunchFailed)
+        {
+            if (result.LaunchErrorCode.HasValue)
+            {
+                return $"Não foi possível iniciar o auxiliar de desinstalação como administrador (código do Windows {result.LaunchErrorCode.Value}). Tente novamente; se o erro persistir, verifique o log do Connector ou remova o plugin manualmente como administrador.";
+            }
+
+            return HelperLaunchFailed;
+        }
+
+        return UnconfirmedOutcome;
+    }
+
     /// <summary>
     /// Message for one or more pending entries of the same product. A permission denial wins over
     /// a lock because it is the stronger blocker; the row only says "disabled" when every entry's
@@ -2813,6 +2843,7 @@ internal static class OneClickUninstallWorkflow
         int elevatedRemovedCount = 0;
         int cancelledUntouchedCount = 0;
         bool persistFailed = false;
+        bool anyLaunchFailed = false;
         Task? inProgressTask = null;
         string? lastRecoveryMessage = null;
 
@@ -2930,9 +2961,15 @@ internal static class OneClickUninstallWorkflow
                     lastRecoveryMessage = PendingUninstallMessages.InProgress;
                     break;
 
+                case ElevatedRemovalOutcome.Failed:
                 default:
                     remaining.Add(entry);
-                    lastRecoveryMessage = "Não foi possível confirmar o resultado da desinstalação. Verifique o painel e tente novamente.";
+                    if (elevated.BlockReason == ElevatedRemovalBlockReason.LaunchFailed)
+                    {
+                        anyLaunchFailed = true;
+                    }
+
+                    lastRecoveryMessage = PendingUninstallMessages.ForElevatedFailure(elevated);
                     break;
             }
         }
@@ -3010,7 +3047,7 @@ internal static class OneClickUninstallWorkflow
         }
 
         return new OneClickUninstallResult(
-            OneClickUninstallOutcome.PendingRecovery,
+            anyLaunchFailed ? OneClickUninstallOutcome.Failed : OneClickUninstallOutcome.PendingRecovery,
             recoveryMsg,
             remaining,
             persistFailed: persistFailed,
