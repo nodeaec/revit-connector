@@ -188,7 +188,7 @@ internal static class PendingUninstallMessages
 
     /// <summary>OS Windows PowerShell helper is unavailable on this computer.</summary>
     internal const string HelperUnavailable =
-        "O auxiliar de remoção como administrador (Windows PowerShell) não está disponível neste computador.";
+        "O auxiliar de remoção com permissão de administrador (Windows PowerShell) não está disponível neste computador.";
 
     /// <summary>The elevated helper timed out during its initial phase and is still running in the background.</summary>
     internal const string InProgress =
@@ -200,7 +200,7 @@ internal static class PendingUninstallMessages
 
     /// <summary>The OS could not start the elevated helper process.</summary>
     internal const string HelperLaunchFailed =
-        "Não foi possível iniciar o auxiliar de desinstalação como administrador. Tente novamente; se o erro persistir, verifique o log do Connector ou remova o plugin manualmente como administrador.";
+        "Não foi possível iniciar o auxiliar de desinstalação com permissão de administrador. Tente novamente; se o erro persistir, verifique o log do Connector ou entre em contato com o suporte.";
 
     /// <summary>The elevated helper finished or failed without a confirmed disk outcome.</summary>
     internal const string UnconfirmedOutcome =
@@ -219,7 +219,7 @@ internal static class PendingUninstallMessages
         {
             if (result.LaunchErrorCode.HasValue)
             {
-                return $"Não foi possível iniciar o auxiliar de desinstalação como administrador (código do Windows {result.LaunchErrorCode.Value}). Tente novamente; se o erro persistir, verifique o log do Connector ou remova o plugin manualmente como administrador.";
+                return $"Não foi possível iniciar o auxiliar de desinstalação com permissão de administrador (código do Windows {result.LaunchErrorCode.Value}). Tente novamente; se o erro persistir, verifique o log do Connector ou entre em contato com o suporte.";
             }
 
             return HelperLaunchFailed;

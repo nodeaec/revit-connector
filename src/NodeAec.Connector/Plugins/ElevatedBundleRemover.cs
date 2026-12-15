@@ -216,7 +216,7 @@ function Test-RevitRunning {
     finally { foreach ($p in $procs) { $p.Dispose() } }
 }
 function Open-GuardedDir([string]$path, [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]$list) {
-    $g = Open-Guard $path $true 0x80000000
+    $g = Open-Guard $path $true ([uint32]2147483648)
     $list.Add($g)
     $a = Get-HandleAttributes $g
     if (($a -band 0x400) -ne 0 -or ($a -band 0x10) -eq 0) { return $false }
@@ -224,6 +224,7 @@ function Open-GuardedDir([string]$path, [Collections.Generic.List[Microsoft.Win3
 }
 function New-SignalDirAcl {
     $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null))
     $acl.SetAccessRuleProtection($true, $false)
     $inh = [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
     $prop = [Security.AccessControl.PropagationFlags]::None
@@ -238,18 +239,61 @@ function New-SignalDirAcl {
     }
     $acl
 }
+function Test-SignalDirSecurity([string]$path) {
+    $cur = [IO.Directory]::GetAccessControl($path)
+    if (-not $cur.AreAccessRulesProtected) { return $false }
+    $sysSid = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
+    $adminSid = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
+    $usersSid = [Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::BuiltinUsersSid, $null)
+    $owner = $cur.GetOwner([Security.Principal.SecurityIdentifier])
+    if ($null -eq $owner -or (-not $owner.Equals($sysSid) -and -not $owner.Equals($adminSid))) { return $false }
+    $fc = [int][Security.AccessControl.FileSystemRights]::FullControl
+    $rx = [int][Security.AccessControl.FileSystemRights]::ReadAndExecute
+    $rxAllow = $rx -bor [int][Security.AccessControl.FileSystemRights]::Synchronize
+    $hasSys = $false
+    $hasAdmin = $false
+    $hasUsers = $false
+    foreach ($r in $cur.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($r.IsInherited -or $r.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { return $false }
+        $rsid = $r.IdentityReference
+        $rights = [int]$r.FileSystemRights
+        if ($rsid.Equals($sysSid)) {
+            if (($rights -band $fc) -ne $fc) { return $false }
+            $hasSys = $true
+        }
+        elseif ($rsid.Equals($adminSid)) {
+            if (($rights -band $fc) -ne $fc) { return $false }
+            $hasAdmin = $true
+        }
+        elseif ($rsid.Equals($usersSid)) {
+            if (($rights -band (-bnot $rxAllow)) -ne 0 -or ($rights -band $rx) -ne $rx) { return $false }
+            $hasUsers = $true
+        }
+        else {
+            return $false
+        }
+    }
+    return ($hasSys -and $hasAdmin -and $hasUsers)
+}
 function Ensure-GuardedDir([string]$path, [Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]]$list, [Security.AccessControl.DirectorySecurity]$acl) {
+    $opened = $false
     try {
         if (-not (Open-GuardedDir $path $list)) { return $false }
-        if ($null -ne $acl) { [IO.Directory]::SetAccessControl($path, $acl) }
-        return $true
+        $opened = $true
     }
     catch [ComponentModel.Win32Exception] {
         $e = $_.Exception.NativeErrorCode
         if ($e -ne 2 -and $e -ne 3) { return $false }
     }
-    if ($null -ne $acl) { [void][IO.Directory]::CreateDirectory($path, $acl) } else { [void][IO.Directory]::CreateDirectory($path) }
-    Open-GuardedDir $path $list
+    if (-not $opened) {
+        if ($null -ne $acl) { [void][IO.Directory]::CreateDirectory($path, $acl) } else { [void][IO.Directory]::CreateDirectory($path) }
+        if (-not (Open-GuardedDir $path $list)) { return $false }
+    }
+    if ($null -ne $acl) {
+        [IO.Directory]::SetAccessControl($path, $acl)
+        if (-not (Test-SignalDirSecurity $path)) { return $false }
+    }
+    return $true
 }
 function Write-ArmedSignal([string]$signalId, [string]$programData) {
     if ([string]::IsNullOrWhiteSpace($signalId) -or $signalId -cnotmatch '^[0-9a-f]{32}$') { return $null }

@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using NodeAec.Connector.Config;
 using NodeAec.Connector.Diagnostics;
 using NodeAec.Connector.Plugins;
@@ -189,12 +190,12 @@ public class UninstallElevationTests : IDisposable
         string longFolder = "A1b2C3d4E5f6G7h8I9j0-K1l2M3n4O5p6Q7r8S9t0_U1v2W3x4Y5z6." +
                             "a9B8c7D6e5F4g3H2i1J0-k9L8m7N6o5P4q3R2s1T0_u9V8w7X6y5Z4." +
                             "m1N2o3P4q5R6s7T8u9V0-w1X2y3Z4a5B6c7D8e9F0_g1H2i3J4k5L6." +
-                            "p9Q8r7S6t5U4v3W2x1Y0-z9A8b7C6d5E4f3G2.bundle";
+                            "p9Q8r7S6t5U4v3W2x1Y0-z9A8b7C6d5E4f3G2h1I2j3K.bundle";
         string worstBundle = @"C:\ProgramData\Autodesk\ApplicationPlugins\" + longFolder;
         string worstSlug = "a1b2c3d4e-f5g6h7i8j-k9l0m1n2o-p3q4r5s6t-u7v8w9x0y-z1a2b3c4d-e5f6g7h8i-j9k0l1m2n-o3p4q5r6s-t7u8v9w0x1";
         string signalId = "9f8e7d6c5b4a3210fedcba9876543210";
 
-        Assert.True(worstBundle.Length >= 250, $"Expected near-MAX_PATH bundle, got {worstBundle.Length}.");
+        Assert.Equal(259, worstBundle.Length);
         Assert.Equal(100, worstSlug.Length);
         Assert.True(ProductSlugs.IsValid(worstSlug));
 
@@ -229,16 +230,34 @@ public class UninstallElevationTests : IDisposable
             "0123456789abcdef0123456789abcdef",
             residentTimeoutSeconds: 3600);
 
+        int openDirFnIdx = script.IndexOf("function Open-GuardedDir", StringComparison.Ordinal);
+        int newAclFnIdx = script.IndexOf("function New-SignalDirAcl", StringComparison.Ordinal);
+        int verifySecFnIdx = script.IndexOf("function Test-SignalDirSecurity", StringComparison.Ordinal);
         int ensureFnIdx = script.IndexOf("function Ensure-GuardedDir", StringComparison.Ordinal);
         int writeFnIdx = script.IndexOf("function Write-ArmedSignal", StringComparison.Ordinal);
-        Assert.True(ensureFnIdx >= 0 && writeFnIdx > ensureFnIdx);
+        Assert.True(openDirFnIdx >= 0 && newAclFnIdx > openDirFnIdx && verifySecFnIdx > newAclFnIdx && ensureFnIdx > verifySecFnIdx && writeFnIdx > ensureFnIdx);
 
-        // Inside Ensure-GuardedDir: Open-GuardedDir must run BEFORE any CreateDirectory call.
+        // Open-GuardedDir must pass a parenthesized decimal [uint32] cast (PS 5.1 rejects bare 0x80000000 as negative Int32).
+        string openDirBody = script.Substring(openDirFnIdx, newAclFnIdx - openDirFnIdx);
+        Assert.Contains("Open-Guard $path $true ([uint32]2147483648)", openDirBody);
+        Assert.DoesNotContain("0x80000000", openDirBody, StringComparison.OrdinalIgnoreCase);
+
+        // Inside Ensure-GuardedDir: Open-GuardedDir runs before CreateDirectory, and both branches converge
+        // onto SetAccessControl + Test-SignalDirSecurity after holding the guarded directory handle.
         string ensureBody = script.Substring(ensureFnIdx, writeFnIdx - ensureFnIdx);
         int openInEnsure = ensureBody.IndexOf("Open-GuardedDir", StringComparison.Ordinal);
         int createInEnsure = ensureBody.IndexOf("CreateDirectory", StringComparison.Ordinal);
+        int reopenAfterCreate = ensureBody.IndexOf("Open-GuardedDir", createInEnsure, StringComparison.Ordinal);
+        int setAclInEnsure = ensureBody.IndexOf("SetAccessControl($path, $acl)", StringComparison.Ordinal);
+        int verifyInEnsure = ensureBody.IndexOf("Test-SignalDirSecurity $path", StringComparison.Ordinal);
         Assert.True(openInEnsure >= 0 && createInEnsure > openInEnsure,
             "Ensure-GuardedDir must open/validate reparse attributes before calling CreateDirectory.");
+        Assert.True(reopenAfterCreate > createInEnsure,
+            "Ensure-GuardedDir must reopen and validate the directory guard immediately after CreateDirectory.");
+        Assert.True(setAclInEnsure > reopenAfterCreate,
+            "Ensure-GuardedDir must apply SetAccessControl after both existing and CreateDirectory paths converge.");
+        Assert.True(verifyInEnsure > setAclInEnsure,
+            "Ensure-GuardedDir must verify final owner and DACL (fail-closed) after SetAccessControl.");
 
         // Inside Write-ArmedSignal: %ProgramData% -> NodeAec -> uninstall-signals (with ACL) -> CreateFileW.
         int endWriteFnIdx = script.IndexOf("function Exit-ForWin32", writeFnIdx, StringComparison.Ordinal);
@@ -253,18 +272,49 @@ public class UninstallElevationTests : IDisposable
         Assert.True(createFile > guardSignalDir, "Signal file must be created only after all directory guards succeed.");
         Assert.DoesNotContain("[IO.Directory]::CreateDirectory($signalDir)", writeBody);
 
-        // Explicit DACL: disables inheritance, grants FullControl to SYSTEM & Administrators, ReadAndExecute only to Users.
-        Assert.Contains("SetAccessRuleProtection($true, $false)", script);
-        Assert.Contains("WellKnownSidType]::LocalSystemSid, [Security.AccessControl.FileSystemRights]::FullControl", script);
-        Assert.Contains("WellKnownSidType]::BuiltinAdministratorsSid, [Security.AccessControl.FileSystemRights]::FullControl", script);
-        Assert.Contains("WellKnownSidType]::BuiltinUsersSid, [Security.AccessControl.FileSystemRights]::ReadAndExecute", script);
-        Assert.Contains("SetAccessControl($path, $acl)", script);
-        Assert.Contains("CreateDirectory($path, $acl)", script);
+        // Explicit DACL + trusted owner: disables inheritance, sets Administrators owner, grants FullControl to SYSTEM & Administrators, ReadAndExecute only to Users.
+        string newAclBody = script.Substring(newAclFnIdx, verifySecFnIdx - newAclFnIdx);
+        Assert.Contains("SetOwner([Security.Principal.SecurityIdentifier]::new([Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null))", newAclBody);
+        Assert.Contains("SetAccessRuleProtection($true, $false)", newAclBody);
+        Assert.Contains("WellKnownSidType]::LocalSystemSid, [Security.AccessControl.FileSystemRights]::FullControl", newAclBody);
+        Assert.Contains("WellKnownSidType]::BuiltinAdministratorsSid, [Security.AccessControl.FileSystemRights]::FullControl", newAclBody);
+        Assert.Contains("WellKnownSidType]::BuiltinUsersSid, [Security.AccessControl.FileSystemRights]::ReadAndExecute", newAclBody);
+
+        // Post-ACL security verification rejects unprotected DACLs, untrusted owners, inherited/deny ACEs, extra Users rights, or foreign SIDs.
+        string verifySecBody = script.Substring(verifySecFnIdx, ensureFnIdx - verifySecFnIdx);
+        Assert.Contains("GetAccessControl($path)", verifySecBody);
+        Assert.Contains("AreAccessRulesProtected", verifySecBody);
+        Assert.Contains("GetOwner([Security.Principal.SecurityIdentifier])", verifySecBody);
+        Assert.Contains("$owner.Equals($sysSid)", verifySecBody);
+        Assert.Contains("$owner.Equals($adminSid)", verifySecBody);
+        Assert.Contains("$r.IsInherited", verifySecBody);
+        Assert.Contains("FileSystemRights]::ReadAndExecute", verifySecBody);
+        Assert.Contains("FileSystemRights]::Synchronize", verifySecBody);
+        Assert.Contains("return ($hasSys -and $hasAdmin -and $hasUsers)", verifySecBody);
 
         // CREATE_NEW (1) + FILE_FLAG_OPEN_REPARSE_POINT (0x00200000) + nNumberOfLinks == 1 preserved.
         Assert.Contains("[uint32]1, [uint32]0x00200000", writeBody);
         Assert.Contains("[BitConverter]::ToUInt32($info, 40)", writeBody);
         Assert.Contains("$nLinks -ne 1", writeBody);
+    }
+
+    [Fact]
+    public void BuildScript_NeverUsesHighBitHexLiteralsThatBreakPowerShell51UInt32Binding()
+    {
+        string script = ElevatedBundleRemover.BuildScript(
+            Path.Combine(_machineRoot, "Sample.bundle"),
+            SampleSlug,
+            "0123456789abcdef0123456789abcdef",
+            residentTimeoutSeconds: 3600);
+
+        // Windows PowerShell 5.1 parses 8-digit hex literals >= 0x80000000 as negative Int32,
+        // which throws ParameterBindingArgumentTransformationException when bound to [uint32].
+        MatchCollection highBitHex = Regex.Matches(script, @"0[xX][89a-fA-F][0-9a-fA-F]{7}\b");
+        Assert.Empty(highBitHex);
+
+        // Command-mode calls to Open-Guard must never pass an unparenthesized [uint32] cast (PS 5.1 parses it as a string).
+        MatchCollection unparenthesizedCast = Regex.Matches(script, @"Open-Guard\s+\S+\s+\S+\s+\[uint32\]");
+        Assert.Empty(unparenthesizedCast);
     }
 
     [Fact]
@@ -712,6 +762,8 @@ public class UninstallElevationTests : IDisposable
             PendingUninstallMessages.InProgress,
             PendingUninstallMessages.HelperUnavailable,
             PendingUninstallMessages.HelperLaunchFailed,
+            PendingUninstallMessages.ForElevatedFailure(new ElevatedRemovalResult(ElevatedRemovalOutcome.Failed, ElevatedRemovalBlockReason.LaunchFailed, launchErrorCode: 206)),
+            PendingUninstallMessages.ForElevatedFailure(new ElevatedRemovalResult(ElevatedRemovalOutcome.Failed, ElevatedRemovalBlockReason.LaunchFailed)),
             PendingUninstallMessages.UnconfirmedOutcome,
             PendingUninstallMessages.Rejected,
             PendingUninstallMessages.RejectedDisabled,
@@ -720,6 +772,8 @@ public class UninstallElevationTests : IDisposable
         foreach (string msg in messages)
         {
             Assert.DoesNotContain("Remover como administrador", msg, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("como administrador", msg, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("manualmente", msg, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("reabra o Revit", msg, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain(":\\", msg, StringComparison.Ordinal);
             Assert.DoesNotContain("http", msg, StringComparison.OrdinalIgnoreCase);
