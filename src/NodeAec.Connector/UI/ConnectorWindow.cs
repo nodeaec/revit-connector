@@ -1465,7 +1465,9 @@ public class ConnectorWindow : Window
                         await RefreshPendingStateAsync().ConfigureAwait(true);
                     }
 
-                    SetFeedback(result.Message, UiTheme.Warning);
+                    SetFeedback(
+                        result.Message,
+                        result.Outcome == OneClickUninstallOutcome.Failed ? UiTheme.Danger : UiTheme.Warning);
                     RenderPluginRows();
                     break;
             }
@@ -1680,9 +1682,16 @@ public class ConnectorWindow : Window
                     SetFeedback("A desinstalação foi cancelada. Nenhuma alteração foi feita.", UiTheme.Warning);
                     break;
 
+                case ElevatedRemovalOutcome.Failed:
                 default:
-                    SetFeedback("Não foi possível confirmar o resultado da desinstalação. Verifique o painel e tente novamente.", UiTheme.Warning);
+                {
+                    string msg = PendingUninstallMessages.ForElevatedFailure(result);
+                    SetFeedback(
+                        msg,
+                        result.BlockReason == ElevatedRemovalBlockReason.LaunchFailed ? UiTheme.Danger : UiTheme.Warning);
+                    RenderPluginList();
                     break;
+                }
             }
         }
         finally
