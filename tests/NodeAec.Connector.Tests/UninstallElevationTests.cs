@@ -57,6 +57,16 @@ public class UninstallElevationTests : IDisposable
         RequestedAtUtc = DateTimeOffset.UtcNow,
     };
 
+    /// <summary>
+    /// Reads a file that may still be held open by <see cref="ConnectorLog"/> on Windows.
+    /// </summary>
+    private static string ReadShared(string path)
+    {
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+        return reader.ReadToEnd();
+    }
+
     // ---------- Strict machine-root confinement ----------
 
     [Fact]
@@ -649,7 +659,7 @@ public class UninstallElevationTests : IDisposable
             Assert.Equal(ElevatedRemovalBlockReason.LaunchFailed, result.BlockReason);
             Assert.Equal(206, result.LaunchErrorCode);
 
-            string logText = File.ReadAllText(ConnectorLog.GetLogFilePath());
+            string logText = ReadShared(ConnectorLog.GetLogFilePath());
             Assert.Contains("NativeErrorCode=206", logText);
             Assert.Contains("Sample.bundle", logText);
             Assert.Contains("The filename or extension is too long", logText);
