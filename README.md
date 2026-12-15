@@ -1,5 +1,33 @@
 # Node.aec Connector for Autodesk Revit
 
+## Integrate with a coding agent
+
+Point your coding agent (Claude Code, Codex, OpenCode, Cursor, Antigravity, etc.) at this repository: it integrates Node.aec licensing into an existing Revit plugin or scaffolds a new licensed plugin.
+
+Replace `<your-product-slug>` with the product slug registered on Node.aec.
+
+**Existing plugin:**
+
+```text
+Integrate Node.aec licensing into my existing Autodesk Revit plugin (product slug: <your-product-slug>).
+Follow the agent instructions in the repository https://github.com/nodeaec/revit-connector (start at AGENTS.md).
+Before changing any files, ask me the questions required there and wait for my answers.
+When finished, build the plugin and list the manual Revit checks I still have to run.
+```
+
+**New plugin:**
+
+```text
+Create a new Autodesk Revit plugin licensed through Node.aec (product slug: <your-product-slug>).
+Follow the agent instructions in the repository https://github.com/nodeaec/revit-connector (start at AGENTS.md).
+Before writing any code, ask me the questions required there and wait for my answers.
+When finished, build the plugin and list the manual Revit checks I still have to run.
+```
+
+The agent instructions live in [`AGENTS.md`](AGENTS.md) and [`.agents/skills/licensing-integrate/SKILL.md`](.agents/skills/licensing-integrate/SKILL.md); the manual path ([Partner Integration Guide](docs/PARTNER_INTEGRATION.md) and [Plugin integration in 30 seconds](#plugin-integration-in-30-seconds)) continues below.
+
+---
+
 The Node.aec Connector is a Revit add-in (Revit 2023–2027) that handles the licenses of every
 plugin sold through [Node.aec](https://nodeaec.com.br).
 
@@ -20,7 +48,7 @@ Everything appears on a single **Node.aec** tab in the Revit Ribbon.
 | Protect **my existing plugin** with Node.aec licensing | [Partner Integration Guide](docs/PARTNER_INTEGRATION.md) |
 | Start a **new plugin** with licensing built in | [Template](https://github.com/nodeaec/templates-revit#readme) (`dotnet new nodeaec-revit-plugin`) |
 | Learn from a **working example** | [Sample Plugin](https://github.com/nodeaec/revit-sample-plugin#readme) |
-| Have a **coding agent** do any of these | The [`licensing-integrate` skill](https://github.com/nodeaec/revit-sample-plugin/tree/main/.agents/skills/licensing-integrate) and the prompts in the guides above |
+| Have a **coding agent** do any of these | [Integrate with a coding agent](#integrate-with-a-coding-agent) and [`.agents/skills/licensing-integrate/SKILL.md`](.agents/skills/licensing-integrate/SKILL.md) |
 | Understand how it works inside (security, flow) | [Architecture](docs/ARCHITECTURE.md) |
 | See the server API contract | [Licensing API](docs/licensing-api.md) |
 | Change this repository | [Building](#building) below and [AGENTS.md](AGENTS.md) |

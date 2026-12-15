@@ -1,5 +1,10 @@
 # AGENTS.md — Engineering and Governance Guidelines for AI Agents
 
+> [!IMPORTANT]
+> **Integrating Node.aec licensing into a partner Revit plugin** (you are not developing this repository): read [`.agents/skills/licensing-integrate/SKILL.md`](.agents/skills/licensing-integrate/SKILL.md) and [`docs/PARTNER_INTEGRATION.md`](docs/PARTNER_INTEGRATION.md), then follow that plan in the partner's repository. **Do not edit this repository.**
+>
+> **Developing or maintaining the Node.aec Connector in this repository:** continue with the rules below.
+
 Canonical engineering guide for autonomous AI agents (Antigravity, Claude Code, Cursor, OpenCode, Copilot) that develop, maintain, or refactor code inside the **`nodeaec/revit-connector`** repository.
 
 Official repository: [github.com/nodeaec/revit-connector](https://github.com/nodeaec/revit-connector)
@@ -21,7 +26,7 @@ The goal is to accelerate the AEC/BIM developer ecosystem by standardizing integ
    - Manages the canonical **`Node.aec`** tab and deduplication via `Autodesk.Windows.ComponentManager`.
 
 > [!NOTE]
-> If your goal is to explain how to integrate Node.aec licensing into an **external user plugin**, use the canonical [`licensing-integrate` skill in the Sample Plugin](https://github.com/nodeaec/revit-sample-plugin/tree/main/.agents/skills/licensing-integrate) (this repo's copy is only a pointer to it) and the [Partner Integration Guide](docs/PARTNER_INTEGRATION.md). This file governs **internal development of this repository**.
+> If your goal is to explain how to integrate Node.aec licensing into an **external user plugin**, use the canonical [`licensing-integrate` skill in this repository](.agents/skills/licensing-integrate/SKILL.md) and the [Partner Integration Guide](docs/PARTNER_INTEGRATION.md); the [Sample Plugin](https://github.com/nodeaec/revit-sample-plugin) is an optional worked example. This file governs **internal development of this repository**.
 
 ---
 
@@ -32,7 +37,7 @@ This repository ships specialized modular skills for autonomous AI agents. Invok
 ### 1. Revit Domain & Tooling
 | Skill | Scope and Activation Triggers | Canonical Path |
 |---|---|---|
-| **`licensing-integrate`** | Pointer to the canonical partner skill in `revit-sample-plugin` (new plugin, existing plugin, learning from the sample). Partner-facing changes go there, not here. | [`.agents/skills/licensing-integrate`](.agents/skills/licensing-integrate/SKILL.md) |
+| **`licensing-integrate`** | Canonical partner integration skill hosted in this repository (new plugin, existing plugin, or learning from the Sample Plugin). | [`.agents/skills/licensing-integrate`](.agents/skills/licensing-integrate/SKILL.md) |
 | **`ribbon-guard`** | Create/modify Ribbon panels and buttons, enforce the `Node.aec` tab, non-blocking icons, and deduplication via AdWindows. | [`.agents/skills/ribbon-guard`](.agents/skills/ribbon-guard/SKILL.md) |
 | **`revit-build-validate`** | Build via `dotnet build`, enforce 0 errors, isolate RevitAPI DLLs, and validate runtime dependencies. | [`.agents/skills/revit-build-validate`](.agents/skills/revit-build-validate/SKILL.md) |
 | **`release-pack`** | Package the `.bundle` zip and the single Setup.exe (Revit 2023–2027) via `release.ps1`, verify SHA-256, and install into local Revit (`%ProgramData%\Autodesk\ApplicationPlugins`). | [`.agents/skills/release-pack`](.agents/skills/release-pack/SKILL.md) |
@@ -130,8 +135,8 @@ check its source of truth, then find every repeat with `grep -rn "<old value>" .
 | Revit API package pins, year → TFM | `Directory.Build.props` | `docs/ARCHITECTURE.md`, this file's stack section |
 | Bundle identity (`ProductCode`, `UpgradeCode`, `AppId`) | `scripts/release.ps1` and `scripts/installer.iss` (a test enforces they match) | `.agents/skills/release-pack/SKILL.md` |
 
-The partner skill lives in `revit-sample-plugin`; its own `AGENTS.md` §13 lists the
-partner-side facts.
+The canonical partner skill lives in [`.agents/skills/licensing-integrate/SKILL.md`](.agents/skills/licensing-integrate/SKILL.md)
+(its §9 lists the partner-side facts); `revit-sample-plugin` serves as the worked example.
 
 ---
 

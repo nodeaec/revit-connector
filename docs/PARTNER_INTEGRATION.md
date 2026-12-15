@@ -410,28 +410,29 @@ stop a determined attacker who controls that machine:
 
 ## 9. With a coding agent
 
-The agent version of this guide is the skill
-[`licensing-integrate`](https://github.com/nodeaec/revit-sample-plugin/tree/main/.agents/skills/licensing-integrate)
-in the Sample Plugin (path B, with `references/migration.md`). Copy that folder into your
-repo's `.agents/skills/`, or let the agent read it from GitHub, and paste this prompt:
+The agent version of this guide is the canonical skill
+[`licensing-integrate`](../.agents/skills/licensing-integrate/SKILL.md) in this repository, with
+agent instructions in [`AGENTS.md`](../AGENTS.md). Point your coding agent (Claude Code, Codex,
+OpenCode, Cursor, Antigravity, etc.) at this repository and paste one of the prompts below.
+
+Replace `<your-product-slug>` with the product slug registered on Node.aec.
+
+**Existing plugin:**
 
 ```text
-Add Node.aec licensing to my existing Autodesk Revit plugin in this repository.
+Integrate Node.aec licensing into my existing Autodesk Revit plugin (product slug: <your-product-slug>).
+Follow the agent instructions in the repository https://github.com/nodeaec/revit-connector (start at AGENTS.md).
+Before changing any files, ask me the questions required there and wait for my answers.
+When finished, build the plugin and list the manual Revit checks I still have to run.
+```
 
-Follow the skill at https://github.com/nodeaec/revit-sample-plugin/tree/main/.agents/skills/licensing-integrate
-(SKILL.md, path B, and references/migration.md). The Sample Plugin in that repo is the
-worked example.
+**New plugin:**
 
-First read my code and report the inventory from references/migration.md section 1
-(projects and frameworks, commands, Ribbon, any existing license check, installer). Then
-ask me the questions in SKILL.md section 2 and wait for my answers.
-
-Then: add the NodeAec.Licensing.Lite package, gate every paid command with Gate.Validate
-as its first statement, move my panels into the shared Node.aec tab, and keep my installer
-working (or switch to the bundle installer if I choose that). Change nothing else.
-
-Finish with: the files you changed, the commands you gated (and any you left ungated, with
-the reason), and the manual Revit checks I still have to run.
+```text
+Create a new Autodesk Revit plugin licensed through Node.aec (product slug: <your-product-slug>).
+Follow the agent instructions in the repository https://github.com/nodeaec/revit-connector (start at AGENTS.md).
+Before writing any code, ask me the questions required there and wait for my answers.
+When finished, build the plugin and list the manual Revit checks I still have to run.
 ```
 
 Questions: open an issue at [github.com/nodeaec/revit-connector/issues](https://github.com/nodeaec/revit-connector/issues)
