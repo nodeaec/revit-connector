@@ -26,6 +26,8 @@ When finished, build the plugin and list the manual Revit checks I still have to
 
 The agent instructions live in [`AGENTS.md`](AGENTS.md) and [`.agents/skills/licensing-integrate/SKILL.md`](.agents/skills/licensing-integrate/SKILL.md); the manual path ([Partner Integration Guide](docs/PARTNER_INTEGRATION.md) and [Plugin integration in 30 seconds](#plugin-integration-in-30-seconds)) continues below.
 
+**Next step after integration:** the product slug passed to `Gate.Validate("<your-product-slug>")` must match the exact lowercase kebab-case slug registered on Node.aec; a typo blocks every user with `GateReason.ProductNotFound`. To publish your plugin and each release, follow the [Node.aec Developer API](https://docs.nodeaec.com.br/) and the [Publishing versions and releases guide](https://docs.nodeaec.com.br/versions-and-releases). Because `NodeAec.Licensing.Lite` is 100% offline, `network.hasAccess: true` is **not** required in your [Security Manifest](https://docs.nodeaec.com.br/submissions-and-manifests) solely for licensing.
+
 ---
 
 The Node.aec Connector is a Revit add-in (Revit 2023–2027) that handles the licenses of every
@@ -49,6 +51,7 @@ Everything appears on a single **Node.aec** tab in the Revit Ribbon.
 | Start a **new plugin** with licensing built in | [Template](https://github.com/nodeaec/templates-revit#readme) (`dotnet new nodeaec-revit-plugin`) |
 | Learn from a **working example** | [Sample Plugin](https://github.com/nodeaec/revit-sample-plugin#readme) |
 | Have a **coding agent** do any of these | [Integrate with a coding agent](#integrate-with-a-coding-agent) and [`.agents/skills/licensing-integrate/SKILL.md`](.agents/skills/licensing-integrate/SKILL.md) |
+| **Publish** your plugin and versions on Node.aec | [Node.aec Developer API](https://docs.nodeaec.com.br/) and [Publishing versions and releases](https://docs.nodeaec.com.br/versions-and-releases) |
 | Understand how it works inside (security, flow) | [Architecture](docs/ARCHITECTURE.md) |
 | See the server API contract | [Licensing API](docs/licensing-api.md) |
 | Change this repository | [Building](#building) below and [AGENTS.md](AGENTS.md) |
@@ -72,10 +75,11 @@ if (!gate.IsLicensed)
 }
 ```
 
-The check runs locally and never touches the network. Your plugin can be
-installed as a `.addin` or as a `.bundle`. The full guide covers the Ribbon tab,
-packaging and a nicer dialog; the [Sample Plugin](https://github.com/nodeaec/revit-sample-plugin)
-is a complete working example.
+Replace `"meu-plugin"` with the product slug registered on Node.aec. The check runs locally and
+never touches the network, so `network.hasAccess: true` is **not** required in your Security
+Manifest solely for licensing. Your plugin can be installed as a `.addin` or as a `.bundle`.
+The full guide covers the Ribbon tab, packaging and a nicer dialog; the
+[Sample Plugin](https://github.com/nodeaec/revit-sample-plugin) is a complete working example.
 
 ---
 

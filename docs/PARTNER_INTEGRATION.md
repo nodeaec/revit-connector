@@ -408,6 +408,17 @@ stop a determined attacker who controls that machine:
 
 ---
 
+## Next step: Publish on Node.aec
+
+After the integration passes the checklist, publish your product slug and each version on Node.aec
+using the [Node.aec Developer API](https://docs.nodeaec.com.br/) and the
+[Publishing versions and releases guide](https://docs.nodeaec.com.br/versions-and-releases).
+The slug passed to `Gate.Validate` must match the registered slug, and because
+`NodeAec.Licensing.Lite` is 100% offline, `network.hasAccess: true` is not required in your
+[Security Manifest](https://docs.nodeaec.com.br/submissions-and-manifests) solely for licensing.
+
+---
+
 ## 9. With a coding agent
 
 The agent version of this guide is the canonical skill

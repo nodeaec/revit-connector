@@ -198,3 +198,13 @@ Do not trust version numbers written in docs, this file included. Check the sour
 
 When a project's version changes, find every doc that repeats it before finishing:
 `grep -rn "<old version>" --include=*.md .`
+
+## 10. Next step: Publish on Node.aec
+
+After the build and manual checks pass, point the user to the
+[Node.aec Developer API](https://docs.nodeaec.com.br/) and the
+[Publishing versions and releases guide](https://docs.nodeaec.com.br/versions-and-releases) to
+publish the product slug and each version. Confirm the slug passed to `Gate.Validate` matches the
+registered slug; `NodeAec.Licensing.Lite` is 100% offline, so `network.hasAccess: true` is not
+required in the [Security Manifest](https://docs.nodeaec.com.br/submissions-and-manifests) solely for
+licensing.
